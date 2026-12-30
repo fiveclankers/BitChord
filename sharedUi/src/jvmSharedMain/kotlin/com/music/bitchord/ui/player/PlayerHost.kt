@@ -170,6 +170,12 @@ interface PlayerHost {
     /** Make that PC the speaker. */
     fun selectConnectOutput(id: String) = Unit
 
+    /** Whether this host can open Connect / PC pairing from the output drawer. */
+    val canOpenConnect: Boolean get() = false
+
+    /** Open the Connect / PC pairing screen. */
+    fun openConnect() = Unit
+
     /** The device picker the output drawer's Cast row opens, in the pipeline dialog's card. */
     @Composable
     fun CastDialog(hazeState: HazeState, onDismiss: () -> Unit) = Unit

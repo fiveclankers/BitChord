@@ -33,6 +33,7 @@ import com.music.bitchord.data.model.QueueTier
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.artworkAt
 import com.music.bitchord.data.model.youTubeThumbnailFallback
+import com.music.bitchord.data.navidrome.NavidromeIndex
 import com.music.bitchord.data.sources.SourceKind
 import com.music.bitchord.data.sources.SourceRegistry
 import com.music.bitchord.data.sources.SourceResolver
@@ -858,6 +859,13 @@ fun Song.toMediaItem(): MediaItem {
         ?: Downloads.verifiedSavedUri(videoId)
     val uriString = offlineUri ?: when {
         videoId.startsWith("content://") || videoId.startsWith("file://") -> videoId
+        NavidromeIndex.isNavidromeKey(videoId) -> {
+            val songId = NavidromeIndex.songIdFromKey(videoId).orEmpty()
+            val fallbackParam = NavidromePlaybackBridge.fallbackYoutubeId(videoId)
+                ?.let { "&$NAVIDROME_FALLBACK_YOUTUBE_PARAM=${Uri.encode(it)}" }
+                .orEmpty()
+            "bitchord://navidrome?id=${Uri.encode(songId)}$fallbackParam${matchQuery()}"
+        }
         // Title, artist and runtime ride along in the URI because they are what
         // a cross-source match is made on, and the resolver runs on ExoPlayer's
         // loader thread with nothing but a DataSpec in hand — see
@@ -1015,10 +1023,14 @@ fun Song.hasYouTubeOriginal(): Boolean =
         !videoId.startsWith("content://") &&
         !videoId.startsWith("file://") &&
         !isVideo &&
+        !NavidromeIndex.isNavidromeKey(videoId) &&
         SourceRegistry.parseTrackKey(videoId) == null
 
 /** A playback URI carrying this is explicitly requested YouTube, never a substitute. */
 const val DIRECT_YOUTUBE_PARAMETER = "direct_youtube"
+
+/** Optional YouTube fallback video id carried on `bitchord://navidrome` URIs. */
+const val NAVIDROME_FALLBACK_YOUTUBE_PARAM = "fy"
 
 /**
  * Which track a playback URI is for, as a media id — the inverse of the URI
@@ -1035,12 +1047,14 @@ const val DIRECT_YOUTUBE_PARAMETER = "direct_youtube"
  * source-backed track differently again, so filing lines under it would scatter
  * one song's story across several names.
  */
-fun mediaIdIn(uri: Uri): String? = if (uri.authority == "source") {
-    val configId = uri.getQueryParameter("s")
-    val trackId = uri.getQueryParameter("t")
-    if (configId != null && trackId != null) SourceRegistry.trackKey(configId, trackId) else null
-} else {
-    uri.getQueryParameter("v")
+fun mediaIdIn(uri: Uri): String? = when (uri.authority) {
+    "source" -> {
+        val configId = uri.getQueryParameter("s")
+        val trackId = uri.getQueryParameter("t")
+        if (configId != null && trackId != null) SourceRegistry.trackKey(configId, trackId) else null
+    }
+    "navidrome" -> uri.getQueryParameter("id")?.takeIf { it.isNotBlank() }?.let(NavidromeIndex::trackKey)
+    else -> uri.getQueryParameter("v")
 }
 
 /**

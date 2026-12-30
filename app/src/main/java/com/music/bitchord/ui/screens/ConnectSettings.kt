@@ -1,14 +1,24 @@
 package com.music.bitchord.ui.screens
 
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Laptop
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -16,20 +26,27 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import android.content.Intent
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.core.net.toUri
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.R
 import com.music.bitchord.connect.LanConnect
 import com.music.bitchord.connect.PairedDevice
 import com.music.bitchord.ui.components.IosSwitch
 import com.music.bitchord.ui.components.PillTextField
+import com.music.bitchord.ui.components.QrCode
 import com.music.bitchord.ui.icons.SfIcons
+import kotlinx.coroutines.launch
 
 /**
  * Settings' way in to BitChord Connect, under Listen Together: the PCs this
@@ -72,6 +89,43 @@ fun ConnectScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) 
     @Suppress("UNUSED_VARIABLE")
     val sources by com.music.bitchord.data.sources.SourceRegistry.configs.collectAsStateWithLifecycle()
     var editingName by remember { mutableStateOf<String?>(null) }
+    var pairLink by remember { mutableStateOf("") }
+    var pairBusy by remember { mutableStateOf(false) }
+    var pairStatus by remember { mutableStateOf<String?>(null) }
+    var pairIsError by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val localEndpoint by LanConnect.localEndpointState.collectAsStateWithLifecycle()
+
+    val submitPairLink: () -> Unit = {
+        val raw = pairLink.trim()
+        val invite = LanConnect.parsePairText(raw)
+        if (invite == null) {
+            pairIsError = true
+            pairStatus = "Enter a valid bitchord-connect://pair?… link."
+        } else if (!pairBusy) {
+            val targetLabel = invite.name?.takeIf { it.isNotBlank() } ?: invite.host
+            pairBusy = true
+            pairIsError = false
+            pairStatus = "Connecting to $targetLabel…"
+            scope.launch {
+                LanConnect.knockPc(invite.host, invite.port, invite.token).fold(
+                    onSuccess = {
+                        pairIsError = false
+                        pairStatus = "Pairing request sent to $targetLabel. Check that the codes match."
+                        pairLink = ""
+                    },
+                    onFailure = { error ->
+                        pairIsError = true
+                        pairStatus = error.message?.takeIf { it.isNotBlank() }
+                            ?: "Couldn't reach $targetLabel."
+                    },
+                )
+                pairBusy = false
+            }
+        }
+    }
 
     Column(
         modifier = modifier
@@ -139,8 +193,113 @@ fun ConnectScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) 
             }
         }
 
+        SettingsGroup(header = "QR & Direct Pairing") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+            ) {
+                Text(
+                    text = "Pair by PC QR Link",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Scan your desktop's QR code with the camera app to open BitChord automatically, or paste its link below.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    PillTextField(
+                        value = pairLink,
+                        onValueChange = {
+                            pairLink = it
+                            if (pairStatus != null) pairStatus = null
+                        },
+                        placeholder = "bitchord-connect://pair?…",
+                        enabled = !pairBusy,
+                        container = MaterialTheme.colorScheme.surface,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                        keyboardActions = KeyboardActions(onGo = { submitPairLink() }),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = submitPairLink,
+                        enabled = !pairBusy && pairLink.isNotBlank(),
+                    ) {
+                        Text(if (pairBusy) "…" else "Connect")
+                    }
+                }
+                pairStatus?.let { status ->
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = status,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (pairIsError) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                    )
+                }
+            }
+
+            val endpoint = localEndpoint
+            if (endpoint != null) {
+                val (host, port) = endpoint
+                val endpointText = "$host:$port"
+                val phoneQrUri = remember(host, port, name) {
+                    Uri.Builder()
+                        .scheme("bitchord-connect")
+                        .authority("phone")
+                        .appendQueryParameter("host", host)
+                        .appendQueryParameter("port", port.toString())
+                        .appendQueryParameter("name", name)
+                        .build()
+                        .toString()
+                }
+                RowDivider()
+                SettingsRow(
+                    icon = SfIcons.ContentCopy,
+                    title = "This phone's address",
+                    subtitle = endpointText,
+                    onClick = {
+                        clipboard.setText(AnnotatedString(endpointText))
+                        Toast.makeText(context, "Copied $endpointText", Toast.LENGTH_SHORT).show()
+                    },
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    QrCode(content = phoneQrUri, size = 112.dp)
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "Direct address QR",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "Enter $endpointText directly in Sonora if automatic discovery isn't available on this network.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+
         // No PC app yet: where to get it.
-        val context = LocalContext.current
         SettingsGroup {
             SettingsRow(
                 icon = SfIcons.Download,

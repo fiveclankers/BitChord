@@ -25,6 +25,10 @@ import androidx.media3.datasource.cache.SimpleCache
 import java.io.IOException
 import com.music.bitchord.data.innertube.StreamResolver
 import com.music.bitchord.data.model.Song
+import com.music.bitchord.data.navidrome.NavidromeConfig
+import com.music.bitchord.data.navidrome.NavidromeIndex
+import com.music.bitchord.data.navidrome.NavidromeProbe
+import com.music.bitchord.data.navidrome.ProbeState
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.sources.DeviceCodecs
 import com.music.bitchord.data.sources.SourceKind
@@ -1426,13 +1430,21 @@ object AudioCache {
         // read-ahead for those is a separate job, and their servers are
         // typically a good deal closer than googlevideo anyway.
         //
+        val upcomingById = upcoming.associateBy { it.mediaId }
         val videoIds = mediaIds.filter { SourceRegistry.parseTrackKey(it) == null }
+            .filter { !NavidromeIndex.isNavidromeKey(it) }
             // A track already on disk needs no reading ahead, and read-ahead
             // speaks only to googlevideo: warming one would spend mobile data
             // fetching a second copy of a file the listener deliberately saved,
             // then cache it under a key playback is never going to ask for —
             // it plays the download instead. See [Song.toMediaItem].
             .filter { it !in Downloads.saved.value }
+            // Skip tracks that Model 2 will serve from Navidrome so read-ahead
+            // never pins YouTube or writes YouTube bytes before playback decides.
+            .filter { id ->
+                val item = upcomingById[id]
+                item == null || !shouldSkipForNavidrome(item)
+            }
         // With substitution possible, only the *bytes* half drops out. Read-
         // ahead builds its own spec below from an id alone and carries none of
         // the title and artist a substitution is matched on — so it resolves
@@ -1548,8 +1560,13 @@ object AudioCache {
         directJob?.cancel()
         val id = upcoming.mediaId
         // A source-backed row resolves through its own source when opened, and
-        // a downloaded or reverted track never reads this entry at all.
-        if (SourceRegistry.parseTrackKey(id) != null || id in Downloads.saved.value || OriginalVersion.isPinned(id)) {
+        // a downloaded, Navidrome, or reverted track never reads this entry at all.
+        if (SourceRegistry.parseTrackKey(id) != null ||
+            NavidromeIndex.isNavidromeKey(id) ||
+            id in Downloads.saved.value ||
+            OriginalVersion.isPinned(id) ||
+            shouldSkipForNavidrome(upcoming)
+        ) {
             directJob = null
             return
         }
@@ -1605,6 +1622,24 @@ object AudioCache {
      * [PlaybackService.prefetchAround][com.music.bitchord.playback.PlaybackService].
      */
     data class Upcoming(val mediaId: String, val target: TrackMatcher.Target)
+
+    private fun shouldSkipForNavidrome(upcoming: Upcoming): Boolean {
+        if (NavidromeIndex.isNavidromeKey(upcoming.mediaId)) return true
+        if (!NavidromeConfig.isConfigured() ||
+            !NavidromeConfig.enabled.value ||
+            !NavidromeConfig.preferOwnedOnYouTube.value ||
+            NavidromeProbe.status.value.state == ProbeState.OFFLINE
+        ) {
+            return false
+        }
+        if (upcoming.target.isVideo) return false
+        if (StreamChoice.substitutesRefused(upcoming.mediaId)) return false
+        return NavidromeIndex.match(
+            title = upcoming.target.title,
+            artist = upcoming.target.artist,
+            durationSec = upcoming.target.durationSec,
+        ) != null
+    }
 
     /**
      * Nothing to read ahead for once playback stops. The queue is cleared with
@@ -2376,8 +2411,10 @@ object AudioCache {
      * [CacheWriter] fetches only the gaps, so a range already partly on disk —
      * from a track played earlier, or skipped back to — costs only the rest.
      */
-    private suspend fun fetch(videoId: String, position: Long, length: Long) =
+    private suspend fun fetch(videoId: String, position: Long, length: Long) {
+        if (NavidromeIndex.isNavidromeKey(videoId)) return
         fetch(videoId, Uri.parse("bitchord://watch?v=$videoId"), position, length)
+    }
 
     /**
      * [pinKey] forces the write to land under [cacheKey] instead of wherever

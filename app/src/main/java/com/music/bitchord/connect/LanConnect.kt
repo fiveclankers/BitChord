@@ -3,6 +3,7 @@ package com.music.bitchord.connect
 import android.content.ComponentName
 import android.content.Context
 import android.media.AudioManager
+import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Handler
@@ -17,14 +18,19 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.music.bitchord.BuildConfig
 import com.music.bitchord.R
+import com.music.bitchord.data.Http
 import com.music.bitchord.data.LikeState
 import com.music.bitchord.data.lyrics.LyricAlignment
 import com.music.bitchord.data.lyrics.LyricLine
 import com.music.bitchord.data.lyrics.LyricsRepository
 import com.music.bitchord.data.lyrics.LyricsSource
+import com.music.bitchord.data.navidrome.NavidromeIndex
+import com.music.bitchord.data.navidrome.NavidromeProbe
+import com.music.bitchord.data.navidrome.ProbeState
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.model.LikeStatus
 import com.music.bitchord.data.model.Song
+import com.music.bitchord.playback.NavidromePlaybackBridge
 import com.music.bitchord.playback.PlaybackService
 import com.music.bitchord.playback.QueueShuffle
 import com.music.bitchord.playback.cast.CastController
@@ -49,9 +55,15 @@ import io.ktor.websocket.Frame
 import io.ktor.websocket.close
 import io.ktor.websocket.readBytes
 import io.ktor.websocket.readText
+import java.io.IOException
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.net.SocketTimeoutException
 import java.security.interfaces.ECPublicKey
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -68,6 +80,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.HttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 
 /**
  * BitChord Connect on the phone: the desktop app on the same network, as a
@@ -119,6 +138,9 @@ object LanConnect {
     /** A desktop asking to pair; both screens show [code]. */
     data class PairingRequest(val name: String, val platform: String, val form: String, val code: String)
 
+    /** A QR/URI pairing invite advertised by the desktop app. */
+    data class PairInvite(val host: String, val port: Int, val token: String, val name: String? = null)
+
     private val _peers = MutableStateFlow<List<Peer>>(emptyList())
     val peers: StateFlow<List<Peer>> = _peers.asStateFlow()
 
@@ -152,8 +174,26 @@ object LanConnect {
     )
     private val main = Handler(Looper.getMainLooper())
 
+    private val _localEndpointState = MutableStateFlow<Pair<String, Int>?>(null)
+    val localEndpointState: StateFlow<Pair<String, Int>?> = _localEndpointState.asStateFlow()
+
+    private val lifecycleLock = Any()
+
+    @Volatile
+    private var startJob: Job? = null
+
+    @Volatile
     private var server: EmbeddedServer<*, *>? = null
+    @Volatile
     private var port = 0
+    private val knockClient: OkHttpClient by lazy {
+        Http.transportClient.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
     private var nsdListener: NsdManager.RegistrationListener? = null
     private val sessions = ConcurrentHashMap<String, Session>()
     private var pairingDecision: CompletableDeferred<Boolean>? = null
@@ -205,6 +245,141 @@ object LanConnect {
 
     fun declinePairing() = decidePairing(false)
 
+    /** Returns `(phoneLanIpv4, port)` while the Connect server is running, or `null` otherwise. */
+    fun localEndpoint(): Pair<String, Int>? = localEndpointState.value
+
+    /**
+     * Parses `bitchord-connect://pair?host=...&port=...&token=...&name=...`,
+     * validating non-blank host, port in `1..65535`, and non-blank token.
+     */
+    fun parsePairUri(uri: Uri): PairInvite? {
+        if (!uri.scheme.equals("bitchord-connect", ignoreCase = true)) return null
+        if (!uri.authority.equals("pair", ignoreCase = true)) return null
+        val host = uri.getQueryParameter("host")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (host.any { it.isWhitespace() } || '/' in host || '?' in host || '#' in host) return null
+        val portNum = uri.getQueryParameter("port")?.trim()?.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        val token = uri.getQueryParameter("token")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val name = uri.getQueryParameter("name")?.trim()?.takeIf { it.isNotEmpty() }
+        return PairInvite(host = host, port = portNum, token = token, name = name)
+    }
+
+    /** Parses a full `bitchord-connect://pair?...` URI string or trimmed `pair?...` text. */
+    fun parsePairText(raw: String): PairInvite? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val candidate = when {
+            trimmed.startsWith("bitchord-connect://", ignoreCase = true) -> trimmed
+            trimmed.startsWith("pair?", ignoreCase = true) -> "bitchord-connect://$trimmed"
+            else -> return null
+        }
+        return runCatching { parsePairUri(Uri.parse(candidate)) }.getOrNull()
+    }
+
+    /**
+     * Ensures this phone's Connect server is listening, then POSTs this phone's
+     * LAN endpoint and the invite token to `http://<host>:<port>/knock`.
+     */
+    suspend fun knockPc(host: String, port: Int, token: String): Result<Unit> {
+        if (!::app.isInitialized || store == null) {
+            return Result.failure(IllegalStateException("BitChord Connect is unavailable on this device"))
+        }
+        val cleanHost = host.trim()
+        val cleanToken = token.trim()
+        if (cleanHost.isEmpty()) {
+            return Result.failure(IllegalArgumentException("PC host address is empty"))
+        }
+        if (port !in 1..65535) {
+            return Result.failure(IllegalArgumentException("PC port must be between 1 and 65535"))
+        }
+        if (cleanToken.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Pairing token is missing"))
+        }
+        if (server == null || this.port <= 0 || !_enabled.value) {
+            setEnabled(true)
+            val started = withTimeoutOrNull(5_000L) {
+                while (server == null || this@LanConnect.port <= 0) {
+                    if (server == null && !_enabled.value && startJob?.isActive != true) return@withTimeoutOrNull false
+                    delay(50L)
+                }
+                true
+            } ?: false
+            if (!started) {
+                return Result.failure(IllegalStateException("Could not start BitChord Connect server on this phone"))
+            }
+        }
+        if (_localEndpointState.value == null && server != null && this.port > 0) {
+            _localEndpointState.value = findSiteLocalIpv4()?.let { it to this.port }
+        }
+        val (phoneHost, phonePort) = localEndpoint()
+            ?: return Result.failure(IllegalStateException("No local LAN IPv4 address found on this phone"))
+        val url = runCatching {
+            HttpUrl.Builder()
+                .scheme("http")
+                .host(cleanHost.removePrefix("[").removeSuffix("]"))
+                .port(port)
+                .addPathSegment("knock")
+                .build()
+        }.getOrElse {
+            return Result.failure(IllegalArgumentException("Invalid PC address: $cleanHost:$port"))
+        }
+        val payload = buildJsonObject {
+            put("token", cleanToken)
+            put("host", phoneHost)
+            put("port", phonePort)
+        }.toString()
+        val request = Request.Builder()
+            .url(url)
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        return withContext(Dispatchers.IO) {
+            try {
+                knockClient.newCall(request).execute().use { response ->
+                    if (response.isSuccessful) {
+                        Result.success(Unit)
+                    } else if (response.code == 401 || response.code == 403) {
+                        Result.failure(IOException("Pairing invite expired or rejected (HTTP ${response.code})"))
+                    } else {
+                        Result.failure(IOException("PC rejected pairing knock (HTTP ${response.code})"))
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: SocketTimeoutException) {
+                Result.failure(IOException("Timed out reaching PC at $cleanHost:$port"))
+            } catch (e: IOException) {
+                Result.failure(IOException(e.message?.takeIf { it.isNotBlank() } ?: "Could not reach PC at $cleanHost:$port", e))
+            } catch (t: Throwable) {
+                Result.failure(IOException("Could not reach PC at $cleanHost:$port", t))
+            }
+        }
+    }
+
+    private fun findSiteLocalIpv4(): String? = runCatching {
+        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
+        var fallback: String? = null
+        while (interfaces.hasMoreElements()) {
+            val iface = interfaces.nextElement()
+            if (!iface.isUp || iface.isLoopback) continue
+            val name = iface.name.orEmpty().lowercase()
+            val preferred = name.startsWith("wlan") ||
+                name.startsWith("ap") ||
+                name.startsWith("swlan") ||
+                name.startsWith("eth") ||
+                name.startsWith("rndis") ||
+                name.startsWith("usb")
+            val addresses = iface.inetAddresses
+            while (addresses.hasMoreElements()) {
+                val addr = addresses.nextElement()
+                if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                    val ip = addr.hostAddress ?: continue
+                    if (preferred) return@runCatching ip
+                    if (fallback == null) fallback = ip
+                }
+            }
+        }
+        fallback
+    }.getOrNull()
+
     private fun decidePairing(accept: Boolean) {
         pairingDecision?.complete(accept)
     }
@@ -221,6 +396,10 @@ object LanConnect {
         notPortable = { peer ->
             val name = _peers.value.firstOrNull { it.id == peer }?.name ?: "PC"
             toast(app.getString(R.string.connect_track_not_portable, name))
+        },
+        onUnplayable = { peer, message ->
+            val name = _peers.value.firstOrNull { it.id == peer }?.name ?: "PC"
+            toast(message ?: app.getString(R.string.connect_track_not_portable, name))
         },
         onChanged = {
             val active = speaker?.takeIf { it.active }
@@ -372,7 +551,7 @@ object LanConnect {
      * doesn't flood the link; a rollback after YouTube refuses calls it again.
      */
     fun announceLike(videoId: String, status: LikeStatus) {
-        if (!isPortable(videoId)) return
+        if (!isPortable(videoId) || NavidromeIndex.isNavidromeKey(videoId)) return
         val message = Favorite(videoId, status == LikeStatus.LIKE)
         sessions.values.forEach { it.send(message) }
     }
@@ -416,42 +595,81 @@ object LanConnect {
     // ---- Server ---------------------------------------------------------------------
 
     private fun start() {
-        if (server != null) return
-        _enabled.value = true
-        scope.launch {
-            // The default port only if nothing holds it — another BitChord on
-            // this phone, say the installed build beside a dev one. CIO binds
-            // in a coroutine of its own after start() returns, so a taken port
-            // never reaches the runCatching below: it crashed the app instead
-            // of falling back to a port of the system's choosing.
-            val candidates = listOf(ConnectProtocol.DEFAULT_PORT).filter(::portFree) + 0
-            val started = candidates.firstNotNullOfOrNull { candidate ->
-                runCatching {
-                    embeddedServer(CIO, port = candidate, host = "0.0.0.0") {
-                        install(WebSockets) {
-                            pingPeriod = 10.seconds
-                            timeout = 25.seconds
-                            maxFrameSize = 2L * 1024 * 1024
-                        }
-                        routing {
-                            webSocket(ConnectProtocol.PATH) {
-                                // A desktop scanning the network says hello and hangs up;
-                                // a dropped link mid-handshake is not worth a stack trace.
-                                runCatching { handle(this) }
-                                    .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it else Log.d(TAG, "session ended: ${it.message}") }
-                            }
-                        }
-                    }.also { it.start(wait = false) }
-                }.onFailure { Log.w(TAG, "port $candidate: ${it.message}") }.getOrNull()
+        synchronized(lifecycleLock) {
+            if (server != null || startJob?.isActive == true) {
+                _enabled.value = true
+                return
             }
-            if (started == null) {
-                _enabled.value = false
-                return@launch
+            _enabled.value = true
+            val job = scope.launch {
+                val self = coroutineContext[Job]
+                var started: EmbeddedServer<*, *>? = null
+                try {
+                    // The default port only if nothing holds it — another BitChord on
+                    // this phone, say the installed build beside a dev one. CIO binds
+                    // in a coroutine of its own after start() returns, so a taken port
+                    // never reaches the runCatching below: it crashed the app instead
+                    // of falling back to a port of the system's choosing.
+                    val candidates = listOf(ConnectProtocol.DEFAULT_PORT).filter(::portFree) + 0
+                    started = candidates.firstNotNullOfOrNull { candidate ->
+                        if (!_enabled.value) return@firstNotNullOfOrNull null
+                        runCatching {
+                            embeddedServer(CIO, port = candidate, host = "0.0.0.0") {
+                                install(WebSockets) {
+                                    pingPeriod = 10.seconds
+                                    timeout = 25.seconds
+                                    maxFrameSize = 2L * 1024 * 1024
+                                }
+                                routing {
+                                    webSocket(ConnectProtocol.PATH) {
+                                        // A desktop scanning the network says hello and hangs up;
+                                        // a dropped link mid-handshake is not worth a stack trace.
+                                        runCatching { handle(this) }
+                                            .onFailure {
+                                                if (it is CancellationException) throw it
+                                                else Log.d(TAG, "session ended: ${it.message}")
+                                            }
+                                    }
+                                }
+                            }.also { it.start(wait = false) }
+                        }.onFailure { Log.w(TAG, "port $candidate: ${it.message}") }.getOrNull()
+                    }
+                    if (started == null) {
+                        synchronized(lifecycleLock) {
+                            if (startJob === self) _enabled.value = false
+                        }
+                        return@launch
+                    }
+                    val boundPort = started.engine.resolvedConnectors().firstOrNull()?.port
+                        ?: ConnectProtocol.DEFAULT_PORT
+                    val committed = synchronized(lifecycleLock) {
+                        if (!_enabled.value || startJob !== self) {
+                            false
+                        } else {
+                            server = started
+                            port = boundPort
+                            _localEndpointState.value = findSiteLocalIpv4()?.let { it to boundPort }
+                            true
+                        }
+                    }
+                    if (!committed) {
+                        runCatching { started.stop(500, 1500) }
+                        return@launch
+                    }
+                    Log.i(TAG, "listening on $boundPort")
+                    withContext(Dispatchers.Main) {
+                        if (_enabled.value && server === started) registerNsd()
+                    }
+                } catch (ce: CancellationException) {
+                    runCatching { started?.stop(500, 1500) }
+                    throw ce
+                } finally {
+                    synchronized(lifecycleLock) {
+                        if (startJob === self) startJob = null
+                    }
+                }
             }
-            server = started
-            port = started.engine.resolvedConnectors().firstOrNull()?.port ?: ConnectProtocol.DEFAULT_PORT
-            Log.i(TAG, "listening on $port")
-            withContext(Dispatchers.Main) { registerNsd() }
+            startJob = job
         }
     }
 
@@ -461,11 +679,20 @@ object LanConnect {
     }.isSuccess
 
     private fun stop() {
-        _enabled.value = false
+        val pendingStart: Job?
+        val s: EmbeddedServer<*, *>?
+        synchronized(lifecycleLock) {
+            _enabled.value = false
+            pendingStart = startJob
+            startJob = null
+            s = server
+            server = null
+            port = 0
+            _localEndpointState.value = null
+        }
+        pendingStart?.cancel()
         unregisterNsd()
         sessions.values.forEach { it.close("off") }
-        val s = server
-        server = null
         scope.launch { s?.stop(500, 1500) }
         main.post { leavePeer(resumeHere = false) }
     }
@@ -731,7 +958,7 @@ object LanConnect {
             is Ping -> sessions[from]?.send(Pong(message.at))
             is LyricsRequest -> scope.launch { answerLyrics(from, message) }
             // The other device already told YouTube; this only repaints.
-            is Favorite -> if (isPortable(message.id)) {
+            is Favorite -> if (isPortable(message.id) && !NavidromeIndex.isNavidromeKey(message.id)) {
                 LikeState.set(message.id, if (message.liked) LikeStatus.LIKE else LikeStatus.INDIFFERENT)
             }
             else -> Unit
@@ -740,7 +967,11 @@ object LanConnect {
 
     /** A desktop handing its music to this phone. */
     private fun receiveLoad(from: String, load: Load) {
-        if (speaker?.active == true) speaker?.stop(resumeHere = false)
+        if (speaker?.active == true) {
+            // When the same desktop is handing playback over to us, detach silently so
+            // we don't send Pause/Release back and clear its newly selected remote_peer.
+            speaker?.stop(resumeHere = false, notifyPeer = speaker?.peerId != from)
+        }
         if (CastController.state.value.casting) CastController.disconnect(resumeHere = false)
         if (WearBridge.watchOutput.value.active) WearBridge.leaveWatchOutput()
         val songs = load.tracks.map { it.toSong() }
@@ -789,11 +1020,14 @@ object LanConnect {
                     if (QueueShuffle.enabled.value != on) c.toggleShuffle()
                 }
                 "jump" -> {
+                    fun matches(mediaId: String): Boolean =
+                        mediaId == control.id ||
+                            NavidromePlaybackBridge.matchedSongId(mediaId)?.let(NavidromeIndex::trackKey) == control.id
                     val wanted = control.index?.let { windowStart + it }
                     val at = when {
                         wanted != null && wanted in 0 until c.mediaItemCount &&
-                            c.getMediaItemAt(wanted).mediaId == control.id -> wanted
-                        else -> (0 until c.mediaItemCount).firstOrNull { c.getMediaItemAt(it).mediaId == control.id }
+                            matches(c.getMediaItemAt(wanted).mediaId) -> wanted
+                        else -> (0 until c.mediaItemCount).firstOrNull { matches(c.getMediaItemAt(it).mediaId) }
                     }
                     if (at != null) {
                         c.seekTo(at, 0L)
@@ -1007,31 +1241,60 @@ object LanConnect {
 }
 
 /** What a desktop needs to find and show one of this phone's tracks. */
-internal fun Song.toConnect() = ConnectTrack(
-    id = videoId,
-    title = title,
-    artist = artist,
-    artistId = artistId,
-    album = albumName,
-    albumId = albumId,
-    durationMs = durationText?.let(::parseDurationMs),
-    thumbnail = thumbnailUrl,
-    explicit = isExplicit == true,
-    video = isVideo,
-)
+internal fun Song.toConnect(): ConnectTrack {
+    val resolvedNavidromeId = if (!NavidromeIndex.isNavidromeKey(videoId) &&
+        NavidromeProbe.status.value.state == ProbeState.ONLINE
+    ) {
+        NavidromePlaybackBridge.matchedSongId(videoId)
+    } else {
+        null
+    }
+    val connectId = resolvedNavidromeId?.let(NavidromeIndex::trackKey) ?: videoId
+    val safeThumbnail = if (connectId.startsWith("navidrome:")) null else thumbnailUrl
+    return ConnectTrack(
+        id = connectId,
+        title = title,
+        artist = artist,
+        artistId = artistId,
+        album = albumName,
+        albumId = albumId,
+        durationMs = durationText?.let(::parseDurationMs),
+        thumbnail = safeThumbnail,
+        explicit = isExplicit == true,
+        video = isVideo,
+        fallbackYoutubeId = if (resolvedNavidromeId != null) {
+            videoId
+        } else if (NavidromeIndex.isNavidromeKey(connectId)) {
+            NavidromePlaybackBridge.fallbackYoutubeId(connectId)
+        } else {
+            null
+        },
+    )
+}
 
-internal fun ConnectTrack.toSong() = Song(
-    videoId = id,
-    title = title,
-    artist = artist,
-    thumbnailUrl = thumbnail,
-    durationText = durationMs?.let(::formatDuration),
-    artistId = artistId,
-    albumId = albumId,
-    albumName = album,
-    isVideo = video,
-    isExplicit = explicit,
-)
+internal fun ConnectTrack.toSong(): Song {
+    val navidromeSongId = NavidromeIndex.songIdFromKey(id)
+    if (navidromeSongId != null && !fallbackYoutubeId.isNullOrBlank()) {
+        NavidromePlaybackBridge.recordFallbackYoutubeId(id, fallbackYoutubeId)
+    }
+    val indexedTrack = navidromeSongId?.let(NavidromeIndex::trackById)
+    val resolvedThumb = thumbnail?.takeIf { it.isNotBlank() }
+        ?: indexedTrack?.coverArtId?.let { NavidromeIndex.coverArtUrl(it) }
+    val resolvedDuration = durationMs?.takeIf { it > 0L }?.let(::formatDuration)
+        ?: indexedTrack?.durationSec?.takeIf { it > 0 }?.let { formatDuration(it * 1000L) }
+    return Song(
+        videoId = id,
+        title = title.ifBlank { indexedTrack?.title.orEmpty() },
+        artist = artist.ifBlank { indexedTrack?.artist.orEmpty() },
+        thumbnailUrl = resolvedThumb,
+        durationText = resolvedDuration,
+        artistId = artistId ?: indexedTrack?.artistId,
+        albumId = albumId ?: indexedTrack?.albumId,
+        albumName = album ?: indexedTrack?.album?.ifBlank { null },
+        isVideo = video,
+        isExplicit = explicit,
+    )
+}
 
 /** "3:45" or "1:02:03" to milliseconds. */
 internal fun parseDurationMs(text: String): Long? {
@@ -1048,5 +1311,5 @@ internal fun formatDuration(ms: Long): String {
     return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
 }
 
-/** A YouTube video id: the only kind of track the desktop app can play by itself. */
-internal fun isPortable(id: String): Boolean = Regex("^[A-Za-z0-9_-]{11}$").matches(id)
+/** A YouTube video id or a `navidrome:<songId>` track that both devices can play. */
+internal fun isPortable(id: String): Boolean = isPortableTrackId(id)

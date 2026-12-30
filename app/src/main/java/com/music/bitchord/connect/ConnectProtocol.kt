@@ -91,7 +91,7 @@ data class Ping(val at: Long) : ConnectMessage
 @kotlinx.serialization.SerialName("pong")
 data class Pong(val at: Long) : ConnectMessage
 
-/** A track either side can play: [id] is a YouTube video id when the desktop is to play it. */
+/** A track either side can play: a YouTube video id or a `navidrome:<songId>` key. */
 @Serializable
 data class ConnectTrack(
     val id: String,
@@ -104,6 +104,8 @@ data class ConnectTrack(
     val thumbnail: String? = null,
     val explicit: Boolean = false,
     val video: Boolean = false,
+    /** Original YouTube video id when [id] was resolved to a `navidrome:<songId>` track. */
+    val fallbackYoutubeId: String? = null,
 )
 
 @Serializable
@@ -256,6 +258,19 @@ data class WireLyricLine(
     /** start or end. */
     val alignment: String = "start",
 )
+
+private const val NAVIDROME_TRACK_PREFIX = "navidrome:"
+private val YOUTUBE_TRACK_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
+
+/**
+ * Whether [id] can travel between BitChord Android and Sonora Desktop:
+ * an 11-character YouTube video id or a non-empty `navidrome:<songId>` key.
+ */
+fun isPortableTrackId(id: String): Boolean =
+    YOUTUBE_TRACK_ID_REGEX.matches(id) ||
+        (id.startsWith(NAVIDROME_TRACK_PREFIX) &&
+            id.length > NAVIDROME_TRACK_PREFIX.length &&
+            id.substring(NAVIDROME_TRACK_PREFIX.length).isNotBlank())
 
 object Repeat {
     fun fromPlayer(mode: Int): String = when (mode) {

@@ -18,7 +18,8 @@ internal object PlaybackFallback {
     /** Whether [uri] is currently allowed to resolve to something above YouTube. */
     fun isAlternative(uri: String, substitutedYouTube: Boolean): Boolean {
         if (parameter(uri, DIRECT_YOUTUBE_PARAMETER) == "1") return false
-        if (uri.substringBefore('?').substringBefore('#') == "bitchord://source") return true
+        val base = uri.substringBefore('?').substringBefore('#')
+        if (base == "bitchord://source" || base == "bitchord://navidrome") return true
         val rendition = parameter(uri, QualityUpgrade.MARKER)
         return substitutedYouTube || rendition == "hifi" || rendition?.startsWith("hifi-") == true
     }
@@ -70,7 +71,7 @@ internal fun MediaItem.toYouTubeFallbackMediaItem(): MediaItem? {
     if (song.hasYouTubeOriginal()) return song.toDirectYouTubeMediaItem()
 
     val currentUri = localConfiguration?.uri ?: return null
-    if (currentUri.authority != "source") return null
+    if (currentUri.authority != "source" && currentUri.authority != "navidrome") return null
     val cleanMetadata = mediaMetadata.buildUpon()
         .setExtras(Bundle(mediaMetadata.extras ?: Bundle()).apply {
             remove(EXTRA_QUALITY_UPGRADED)

@@ -1,10 +1,16 @@
 package com.music.bitchord.connect
 
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import com.music.bitchord.data.navidrome.NavidromeIndex
+import com.music.bitchord.data.navidrome.NavidromeProbe
+import com.music.bitchord.data.navidrome.ProbeState
+import com.music.bitchord.playback.NavidromePlaybackBridge
 import com.music.bitchord.playback.QueueShuffle
 import com.music.bitchord.playback.cast.CastSink
 import com.music.bitchord.playback.cast.RemoteSpeaker
@@ -34,6 +40,8 @@ internal class PcSpeaker(
     private val send: (peer: String, message: ConnectMessage) -> Boolean,
     /** Tell the listener the track can't play on the desktop. */
     private val notPortable: (peer: String) -> Unit,
+    /** Tell the listener the desktop rejected a track as unplayable, with optional reason. */
+    private val onUnplayable: (peer: String, message: String?) -> Unit = { peer, _ -> notPortable(peer) },
     private val onChanged: () -> Unit,
 ) : RemoteSpeaker {
 
@@ -55,9 +63,15 @@ internal class PcSpeaker(
 
     /** What the desktop was last told the queue is, the playing track's place marked. */
     private var sentIds: List<String> = emptyList()
+    private var sentFallbacks: List<String?> = emptyList()
     private var localRepeatAt = 0L
     private var shuffleMismatchSince = 0L
     private var peerQueue: Queue? = null
+    private val main = Handler(Looper.getMainLooper())
+    private val loadTimeoutRunnable = Runnable {
+        if (!active || !loading) return@Runnable
+        stop(resumeHere = true)
+    }
 
     override val playWhenReady: Boolean get() = wantsPlay
     override val isPlaying: Boolean get() = active && !loading && status?.playing == true && status?.buffering != true
@@ -134,26 +148,28 @@ internal class PcSpeaker(
         player.setMediaItems(tracks.map { it.toSong().toMediaItem() }, index, state.positionMs.coerceAtLeast(0L))
         peerId = peer
         active = true
-        loading = false
+        clearLoading()
         status = state
         statusAt = SystemClock.elapsedRealtime()
         requestedAt = 0L
         wantsPlay = state.playing
         peerQueue = queue
         sentIds = tracks.map { it.id } + "@$index"
+        sentFallbacks = tracks.map { it.fallbackYoutubeId }
         sink?.onRemoteRouteChanged()
         sink?.onRemotePlaybackChanged()
         changed()
     }
 
     /** Hands the music back to the phone at the desktop's place; [resumeHere] plays on here. */
-    fun stop(resumeHere: Boolean) {
+    fun stop(resumeHere: Boolean, notifyPeer: Boolean = true) {
         if (!active) return
         val peer = peerId
         val s = status
         val wasPlaying = wantsPlay
+        val wasLoading = loading
         val position = positionMs
-        if (peer != null) {
+        if (peer != null && notifyPeer) {
             // Paused first: the desktop stops on a Release only for music this
             // phone sent it, not for its own that this phone took up.
             send(peer, Control("pause"))
@@ -162,11 +178,12 @@ internal class PcSpeaker(
         active = false
         peerId = null
         status = null
-        loading = false
+        clearLoading()
         sentIds = emptyList()
+        sentFallbacks = emptyList()
         peerQueue = null
         localPlayer()?.let { player ->
-            val index = s?.track?.id?.let { indexOf(player, it) }
+            val index = if (wasLoading) null else s?.track?.let { indexOf(player, it.id, it.fallbackYoutubeId) }
             if (index != null) player.seekTo(index, position) else player.seekTo(position)
             if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) player.prepare()
             if (resumeHere && wasPlaying) player.play()
@@ -231,7 +248,7 @@ internal class PcSpeaker(
 
     override fun onLocalTransition(item: MediaItem?, reason: Int) {
         if (!active || item == null) return
-        if (item.mediaId == status?.track?.id && !loading) {
+        if (status?.track?.let { matchesLocalId(it, item.mediaId) } == true && !loading) {
             // The desktop moved first; this is the phone catching up.
             sendQueue()
             return
@@ -243,7 +260,8 @@ internal class PcSpeaker(
             return
         }
         val window = sentWindow()
-        val at = window.indexOf(item.mediaId)
+        val mappedId = connectTrackIdFor(item.mediaId)
+        val at = window.indexOf(mappedId).takeIf { it >= 0 } ?: window.indexOf(item.mediaId)
         // A new queue (a song tapped in a list) is loaded whole: the desktop's
         // queue is still the old one, so a jump to a track it doesn't hold
         // would leave it playing what it was.
@@ -251,7 +269,7 @@ internal class PcSpeaker(
         if (at >= 0 && !loading && !newQueue) {
             requestedPositionMs = 0L
             requestedAt = SystemClock.elapsedRealtime()
-            control(Control("jump", id = item.mediaId, index = at))
+            control(Control("jump", id = window[at], index = at))
         } else {
             load(player, 0L, play = wantsPlay || reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO)
         }
@@ -270,7 +288,7 @@ internal class PcSpeaker(
         // now, the desktop would drop this queue as not matching what it plays.
         val current = localPlayer()?.currentMediaItem?.mediaId
         val desktops = sentWindow().getOrNull(sentIndex())
-        if (current != null && desktops != null && current != desktops) return
+        if (current != null && desktops != null && current != desktops && connectTrackIdFor(current) != desktops) return
         sendQueue()
     }
 
@@ -296,8 +314,16 @@ internal class PcSpeaker(
         status = state
         statusAt = SystemClock.elapsedRealtime()
         requestedAt = 0L
-        val id = state.track?.id
-        if (loading && id != null && id == sentWindow().getOrNull(sentIndex())) loading = false
+        val stateTrack = state.track
+        if (loading && stateTrack != null &&
+            matchesSentTrack(
+                incoming = stateTrack,
+                expectedId = sentWindow().getOrNull(sentIndex()),
+                expectedFallbackId = sentFallbacks.getOrNull(sentIndex()),
+            )
+        ) {
+            clearLoading()
+        }
         if (!loading) wantsPlay = state.playing
         if (!state.active && !loading) {
             // The desktop stopped being the speaker by itself (its listener
@@ -333,8 +359,8 @@ internal class PcSpeaker(
         } else {
             shuffleMismatchSince = 0L
         }
-        if (player != null && id != null && !loading && player.currentMediaItem?.mediaId != id) {
-            val index = indexOf(player, id)
+        if (player != null && stateTrack != null && !loading && !matchesLocalId(stateTrack, player.currentMediaItem?.mediaId)) {
+            val index = indexOf(player, stateTrack.id, stateTrack.fallbackYoutubeId)
             if (index != null) player.seekTo(index, 0L) else adoptPeerQueue(player)
         }
         sink?.onRemotePlaybackChanged()
@@ -355,11 +381,13 @@ internal class PcSpeaker(
         // queue items carry the order turning shuffle off goes back to, so
         // they are only replaced when the desk really changed what's next.
         val current = player.currentMediaItemIndex
-        if (current < 0 || player.getMediaItemAt(current).mediaId != queue.tracks[queue.index].id) return
+        val currentTrack = queue.tracks[queue.index]
+        if (current < 0 || !matchesLocalId(currentTrack, player.getMediaItemAt(current).mediaId)) return
         val theirs = queue.tracks.drop(queue.index + 1).map { it.id }
         val ours = (current + 1 until player.mediaItemCount)
             .map { player.getMediaItemAt(it).mediaId }
             .filter(::isPortable)
+            .map(::connectTrackIdFor)
         val overlap = minOf(theirs.size, ours.size)
         if (theirs.take(overlap) == ours.take(overlap) && (theirs.size <= ours.size || ours.size >= ConnectProtocol.QUEUE_AHEAD)) return
         adoptPeerUpcoming(player, current, queue)
@@ -369,13 +397,18 @@ internal class PcSpeaker(
     private fun adoptPeerUpcoming(player: ExoPlayer, current: Int, queue: Queue) {
         val items = queue.tracks.drop(queue.index + 1).map { it.toSong().toMediaItem() }
         player.replaceMediaItems(current + 1, player.mediaItemCount, items)
-        sentIds = window(player).let { (tracks, index) -> tracks.map { it.id } + "@$index" }
+        sentIds = window(player).let { (tracks, index) ->
+            sentFallbacks = tracks.map { it.fallbackYoutubeId }
+            tracks.map { it.id } + "@$index"
+        }
     }
 
     fun onError(error: ConnectError) {
         if (!active) return
         if (error.code == "unplayable") {
-            notPortable(peerId.orEmpty())
+            val peer = peerId.orEmpty()
+            main.removeCallbacks(loadTimeoutRunnable)
+            onUnplayable(peer, error.message?.takeIf { it.isNotBlank() })
             stop(resumeHere = true)
         }
     }
@@ -387,6 +420,7 @@ internal class PcSpeaker(
         val items = queue.tracks.map { it.toSong().toMediaItem() }
         player.setMediaItems(items, queue.index.coerceIn(items.indices), 0L)
         sentIds = queue.tracks.map { it.id } + "@${queue.index}"
+        sentFallbacks = queue.tracks.map { it.fallbackYoutubeId }
     }
 
     // ---- sending --------------------------------------------------------------------------
@@ -397,9 +431,11 @@ internal class PcSpeaker(
         if (tracks.isEmpty() || index < 0) return
         wantsPlay = play
         loading = true
+        scheduleLoadTimeout()
         requestedPositionMs = positionMs
         requestedAt = SystemClock.elapsedRealtime()
         sentIds = tracks.map { it.id } + "@$index"
+        sentFallbacks = tracks.map { it.fallbackYoutubeId }
         val sent = send(
             peer,
             Load(
@@ -422,6 +458,7 @@ internal class PcSpeaker(
         val ids = tracks.map { it.id } + "@$index"
         if (ids == sentIds) return
         sentIds = ids
+        sentFallbacks = tracks.map { it.fallbackYoutubeId }
         send(peer, Queue(tracks, index))
     }
 
@@ -453,10 +490,46 @@ internal class PcSpeaker(
 
     private fun sentIndex(): Int = sentIds.lastOrNull()?.removePrefix("@")?.toIntOrNull() ?: -1
 
-    private fun indexOf(player: Player, mediaId: String): Int? {
+    private fun connectTrackIdFor(mediaId: String): String {
+        if (NavidromeIndex.isNavidromeKey(mediaId)) return mediaId
+        if (NavidromeProbe.status.value.state != ProbeState.ONLINE) return mediaId
+        return NavidromePlaybackBridge.matchedSongId(mediaId)?.let(NavidromeIndex::trackKey) ?: mediaId
+    }
+
+    private fun matchesLocalId(track: ConnectTrack, mediaId: String?): Boolean =
+        mediaId != null && (mediaId == track.id || (track.fallbackYoutubeId != null && mediaId == track.fallbackYoutubeId))
+
+    private fun matchesSentTrack(
+        incoming: ConnectTrack,
+        expectedId: String?,
+        expectedFallbackId: String?,
+    ): Boolean {
+        if (expectedId == null) return false
+        if (incoming.id == expectedId) return true
+        if (expectedFallbackId != null && incoming.id == expectedFallbackId) return true
+        if (incoming.fallbackYoutubeId != null && incoming.fallbackYoutubeId == expectedId) return true
+        if (expectedFallbackId != null && incoming.fallbackYoutubeId == expectedFallbackId) return true
+        return false
+    }
+
+    private fun scheduleLoadTimeout() {
+        main.removeCallbacks(loadTimeoutRunnable)
+        main.postDelayed(loadTimeoutRunnable, LOAD_TIMEOUT_MS)
+    }
+
+    private fun clearLoading() {
+        loading = false
+        main.removeCallbacks(loadTimeoutRunnable)
+    }
+
+    private fun indexOf(player: Player, mediaId: String, fallbackMediaId: String? = null): Int? {
         val from = player.currentMediaItemIndex.coerceAtLeast(0)
-        return (from until player.mediaItemCount).firstOrNull { player.getMediaItemAt(it).mediaId == mediaId }
-            ?: (0 until from).firstOrNull { player.getMediaItemAt(it).mediaId == mediaId }
+        val matches: (Int) -> Boolean = { idx ->
+            val id = player.getMediaItemAt(idx).mediaId
+            id == mediaId || (fallbackMediaId != null && id == fallbackMediaId)
+        }
+        return (from until player.mediaItemCount).firstOrNull(matches)
+            ?: (0 until from).firstOrNull(matches)
     }
 
     private fun changed() = onChanged()
@@ -466,5 +539,8 @@ internal class PcSpeaker(
 
         /** How long a repeat change made here outranks the desk's reports. */
         const val SETTINGS_GRACE_MS = 3_000L
+
+        /** Maximum wait for the desktop peer to confirm a handoff load. */
+        const val LOAD_TIMEOUT_MS = 12_000L
     }
 }

@@ -10,6 +10,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.media.audiofx.AudioEffect
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.widget.Toast
 import android.os.Bundle
@@ -105,6 +106,16 @@ import com.music.bitchord.MainActivity
 import com.music.bitchord.data.listentogether.ListenTogether
 import com.music.bitchord.data.listentogether.partyQueueIndexOf
 import com.music.bitchord.data.listentogether.partyUpcomingAfter
+import com.music.bitchord.data.navidrome.NavidromeClient
+import com.music.bitchord.data.navidrome.NavidromeConfig
+import com.music.bitchord.data.navidrome.NavidromeIndex
+import com.music.bitchord.data.navidrome.NavidromeMatchKind
+import com.music.bitchord.data.navidrome.NavidromeProbe
+import com.music.bitchord.data.navidrome.NavidromeRouteTelemetry
+import com.music.bitchord.data.navidrome.NavidromeStreamPlan
+import com.music.bitchord.data.navidrome.NavidromeTelemetry
+import com.music.bitchord.data.navidrome.NavidromeTrack
+import com.music.bitchord.data.navidrome.ProbeState
 import com.music.bitchord.R
 import com.music.bitchord.data.LocalMediaRepository
 import com.music.bitchord.data.OfflinePlaylists
@@ -218,6 +229,118 @@ import java.util.UUID
 
 /** Session command used by both the player UI and the media notification. */
 const val ACTION_TOGGLE_AUTOPLAY = "com.music.bitchord.action.TOGGLE_AUTOPLAY"
+
+/**
+ * Thread-safe bridge tracking which media IDs are currently routed to Navidrome
+ * (directly or via Model 2 matching) so playback bypasses SmartTrackBuffer and
+ * BitChord Connect can advertise `navidrome:<songId>` with its YouTube fallback.
+ */
+internal object NavidromePlaybackBridge {
+    sealed interface PinnedRendition {
+        data class Navidrome(val plan: NavidromeStreamPlan) : PinnedRendition
+        data class YouTubeFallback(
+            val url: String,
+            val headers: Map<String, String> = emptyMap(),
+            val format: StreamFormat = StreamFormat(),
+            val fallbackVideoId: String? = null,
+        ) : PinnedRendition
+    }
+
+    private const val MAX_ENTRIES = 256
+    private val matchedSongsByVideoId = ConcurrentHashMap<String, String>()
+    private val activeNavidromeMediaIds = ConcurrentHashMap.newKeySet<String>()
+    private val pinnedRenditions = ConcurrentHashMap<String, PinnedRendition>()
+    private val fallbackYoutubeIdsByNavidromeKey = ConcurrentHashMap<String, String>()
+
+    fun recordMatch(videoId: String, songId: String) {
+        if (matchedSongsByVideoId.size >= MAX_ENTRIES && !matchedSongsByVideoId.containsKey(videoId)) {
+            matchedSongsByVideoId.keys.firstOrNull { it != videoId }?.let(matchedSongsByVideoId::remove)
+        }
+        matchedSongsByVideoId[videoId] = songId
+        recordDirect(videoId)
+    }
+
+    fun recordDirect(mediaId: String) {
+        if (activeNavidromeMediaIds.size >= MAX_ENTRIES && mediaId !in activeNavidromeMediaIds) {
+            activeNavidromeMediaIds.firstOrNull { it != mediaId }?.let(activeNavidromeMediaIds::remove)
+        }
+        activeNavidromeMediaIds.add(mediaId)
+    }
+
+    fun pinNavidrome(mediaId: String, plan: NavidromeStreamPlan) {
+        if (pinnedRenditions.size >= MAX_ENTRIES && !pinnedRenditions.containsKey(mediaId)) {
+            pinnedRenditions.keys.firstOrNull { it != mediaId }?.let(pinnedRenditions::remove)
+        }
+        pinnedRenditions[mediaId] = PinnedRendition.Navidrome(plan)
+        recordDirect(mediaId)
+    }
+
+    fun pinYouTubeFallback(
+        mediaId: String,
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        format: StreamFormat = StreamFormat(),
+        fallbackVideoId: String? = null,
+    ) {
+        if (pinnedRenditions.size >= MAX_ENTRIES && !pinnedRenditions.containsKey(mediaId)) {
+            pinnedRenditions.keys.firstOrNull { it != mediaId }?.let(pinnedRenditions::remove)
+        }
+        pinnedRenditions[mediaId] = PinnedRendition.YouTubeFallback(
+            url = url,
+            headers = headers,
+            format = format,
+            fallbackVideoId = fallbackVideoId,
+        )
+        matchedSongsByVideoId.remove(mediaId)
+        activeNavidromeMediaIds.remove(mediaId)
+    }
+
+    fun pinnedRendition(mediaId: String?): PinnedRendition? =
+        mediaId?.let { pinnedRenditions[it] }
+
+    fun clearPin(mediaId: String) {
+        pinnedRenditions.remove(mediaId)
+    }
+
+    fun recordFallbackYoutubeId(navidromeKey: String, youtubeId: String?) {
+        val clean = youtubeId?.trim()?.takeIf { it.isNotEmpty() && !NavidromeIndex.isNavidromeKey(it) }
+        if (clean == null) {
+            fallbackYoutubeIdsByNavidromeKey.remove(navidromeKey)
+            return
+        }
+        if (fallbackYoutubeIdsByNavidromeKey.size >= MAX_ENTRIES &&
+            !fallbackYoutubeIdsByNavidromeKey.containsKey(navidromeKey)
+        ) {
+            fallbackYoutubeIdsByNavidromeKey.keys.firstOrNull { it != navidromeKey }
+                ?.let(fallbackYoutubeIdsByNavidromeKey::remove)
+        }
+        fallbackYoutubeIdsByNavidromeKey[navidromeKey] = clean
+    }
+
+    fun fallbackYoutubeId(navidromeKey: String): String? =
+        fallbackYoutubeIdsByNavidromeKey[navidromeKey]
+
+    fun clearMatch(mediaId: String) {
+        matchedSongsByVideoId.remove(mediaId)
+        activeNavidromeMediaIds.remove(mediaId)
+        pinnedRenditions.remove(mediaId)
+    }
+
+    fun matchedSongId(videoId: String): String? = matchedSongsByVideoId[videoId]
+
+    fun isConfirmedNavidromeStream(mediaId: String?): Boolean =
+        mediaId != null && mediaId in activeNavidromeMediaIds
+
+    fun isNavidromeStreamActive(mediaId: String?): Boolean =
+        mediaId != null && (NavidromeIndex.isNavidromeKey(mediaId) || mediaId in activeNavidromeMediaIds)
+
+    fun clearAll() {
+        matchedSongsByVideoId.clear()
+        activeNavidromeMediaIds.clear()
+        pinnedRenditions.clear()
+        fallbackYoutubeIdsByNavidromeKey.clear()
+    }
+}
 
 /** Backoff before each retry of a failed bounded continuation page. */
 private val BOUNDED_CONTINUATION_RETRIES_MS = longArrayOf(2_000L, 5_000L, 15_000L)
@@ -987,6 +1110,15 @@ class PlaybackService : MediaLibraryService() {
     private var listenBrainzStartMs: Long = 0L
 
     private var listenBrainzDurationMs: Long? = null
+    private val navidromeTelemetryByMediaId = ConcurrentHashMap<String, NavidromeRouteTelemetry>()
+    private val navidromeScrobbleInFlight = ConcurrentHashMap.newKeySet<String>()
+    @Volatile
+    private var currentPlaybackMediaId: String? = null
+    private var navidromeScrobbleSongId: String? = null
+    private var navidromeScrobbleStartMs: Long = 0L
+    @Volatile
+    private var navidromeScrobbleSubmitted: Boolean = false
+    private var navidromeScrobbleJob: Job? = null
 
     /**
      * The percentage-threshold scrobble timer for the current track.
@@ -1309,6 +1441,7 @@ class PlaybackService : MediaLibraryService() {
             // lock screen arriving as an afternoon of listening.
             if (!isPlaying) ListeningRecorder.onStopped()
             if (!isPlaying) resonanceThresholdJob?.cancel()
+            if (!isPlaying) navidromeScrobbleJob?.cancel()
 
             // ListenBrainz: "now playing" on play/resume too, not just on
             // transition — a track started from idle or resumed from pause
@@ -1323,6 +1456,7 @@ class PlaybackService : MediaLibraryService() {
                 }
                 submitListenBrainzPlayingNow(song, exoPlayer.currentPosition, durationMs)
                 submitResonancePlayingNow(song, exoPlayer.currentPosition, durationMs)
+                submitNavidromeNowPlaying(song.videoId, durationMs, exoPlayer.currentPosition.coerceAtLeast(0L))
             }
 
             // Discord: a pause has to clear the presence, not just stop
@@ -1544,6 +1678,14 @@ class PlaybackService : MediaLibraryService() {
                 listenBrainzSong = null
                 listenBrainzStartMs = 0L
                 listenBrainzDurationMs = null
+                submitNavidromeFinished(navidromeScrobbleSongId)
+                endedId?.let(NavidromePlaybackBridge::clearPin)
+                currentPlaybackMediaId?.takeIf { it != endedId }?.let(NavidromePlaybackBridge::clearPin)
+                navidromeScrobbleSongId = null
+                navidromeScrobbleStartMs = 0L
+                navidromeScrobbleSubmitted = false
+                navidromeScrobbleJob?.cancel()
+                navidromeScrobbleJob = null
                 // A missed/empty AutoPlay response can let the last queued
                 // track finish before anything is appended. There will be no
                 // item transition to run the ordinary refill path, so give the
@@ -1897,6 +2039,165 @@ class PlaybackService : MediaLibraryService() {
             // usually *not* the one playing, which is exactly why the lines
             // have to say. See [TrackLog.about].
             val about = TrackLog.about(mediaIdIn(dataSpec.uri))
+            // A direct Navidrome track (`bitchord://navidrome?id=<songId>`) is
+            // probed immediately and streamed progressively over byte-range
+            // requests (bypassing SmartTrackBuffer and AudioCache). If Micro is
+            // offline, it falls back straight to YouTube Music.
+            if (dataSpec.uri.authority == "navidrome") {
+                val songId = dataSpec.uri.getQueryParameter("id")?.trim().orEmpty()
+                if (songId.isEmpty()) {
+                    throw java.io.IOException("Missing Navidrome song id")
+                }
+                val mediaId = NavidromeIndex.trackKey(songId)
+                val directYoutube = dataSpec.uri.getQueryParameter(DIRECT_YOUTUBE_PARAMETER) == "1"
+                val fallbackYoutubeId = dataSpec.uri.getQueryParameter(NAVIDROME_FALLBACK_YOUTUBE_PARAM)
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() && !NavidromeIndex.isNavidromeKey(it) }
+                    ?: NavidromePlaybackBridge.fallbackYoutubeId(mediaId)
+                if (fallbackYoutubeId != null) {
+                    NavidromePlaybackBridge.recordFallbackYoutubeId(mediaId, fallbackYoutubeId)
+                }
+                val target = SourceResolver.targetIn(dataSpec.uri)
+                val track = NavidromeIndex.trackById(songId) ?: NavidromeTrack(
+                    id = songId,
+                    title = target.title,
+                    artist = target.artist,
+                    album = target.album.orEmpty(),
+                    durationSec = target.durationSec ?: 0,
+                )
+                // Reuse the pinned rendition on mid-song seeks so probe flips or
+                // Wi-Fi <-> mobile switches never change containers mid-play.
+                if (dataSpec.position > 0L) {
+                    when (val pinned = NavidromePlaybackBridge.pinnedRendition(mediaId)) {
+                        is NavidromePlaybackBridge.PinnedRendition.Navidrome -> if (!directYoutube) {
+                            val plan = pinned.plan
+                            val sourceLabel = navidromeSourceLabel(plan)
+                            NerdStats.onSourceStream(mediaId, navidromeStreamFormat(plan), sourceLabel)
+                            NerdStats.recordSource(mediaId, sourceLabel)
+                            return@Resolver dataSpec.buildUpon()
+                                .setUri(Uri.parse(plan.url))
+                                .setHttpRequestHeaders(emptyMap())
+                                .build()
+                        }
+                        is NavidromePlaybackBridge.PinnedRendition.YouTubeFallback -> {
+                            NerdStats.onSourceStream(mediaId, pinned.format, "YouTube")
+                            NerdStats.recordSource(mediaId, "YouTube")
+                            return@Resolver dataSpec.buildUpon()
+                                .setUri(Uri.parse(pinned.url))
+                                .setHttpRequestHeaders(pinned.headers)
+                                .build()
+                        }
+                        null -> Unit
+                    }
+                }
+                val probe = if (directYoutube) null else runBlocking(about) { NavidromeProbe.checkNow() }
+                val probeSummary = probe?.let { NavidromeProbe.formatSummary(it) } ?: NavidromeProbe.formatSummary()
+                if (!directYoutube && probe?.state == ProbeState.ONLINE && NavidromeConfig.isConfigured()) {
+                    val plan = NavidromeClient.buildStreamPlan(track, isMeteredMobileConnection())
+                    if (plan.url.isNotBlank()) {
+                        NavidromePlaybackBridge.pinNavidrome(mediaId, plan)
+                        val sourceLabel = navidromeSourceLabel(plan)
+                        val format = navidromeStreamFormat(plan)
+                        NerdStats.onSourceStream(mediaId, format, sourceLabel)
+                        NerdStats.recordSource(mediaId, sourceLabel)
+                        publishNavidromeTelemetry(
+                            mediaId,
+                            NavidromeRouteTelemetry(
+                                mediaId = mediaId,
+                                decision = "Navidrome (Direct)",
+                                probeSummary = probeSummary,
+                                streamSummary = plan.detailLabel,
+                                matchKind = NavidromeMatchKind.DIRECT,
+                                fallbackUsed = false,
+                            ),
+                        )
+                        scope.launch {
+                            val p = player ?: return@launch
+                            if (currentPlaybackMediaId == mediaId && p.isPlaying) {
+                                submitNavidromeNowPlaying(
+                                    mediaId,
+                                    p.duration.takeIf { it > 0 },
+                                    p.currentPosition.coerceAtLeast(0L),
+                                )
+                            }
+                        }
+                        return@Resolver dataSpec.buildUpon()
+                            .setUri(Uri.parse(plan.url))
+                            .setHttpRequestHeaders(emptyMap())
+                            .build()
+                    }
+                }
+                NavidromePlaybackBridge.clearMatch(mediaId)
+                val fallback = if (fallbackYoutubeId != null) {
+                    val directUrl = try {
+                        runBlocking(about) {
+                            withTimeout(RESOLVE_TIMEOUT_MS) { StreamResolver.resolve(fallbackYoutubeId) }
+                        }
+                    } catch (e: TimeoutCancellationException) {
+                        TrackLog.w("BitChord", "$mediaId fallbackYoutubeId=$fallbackYoutubeId timed out", about = mediaId)
+                        null
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        TrackLog.w("BitChord", "$mediaId fallbackYoutubeId=$fallbackYoutubeId failed: ${e.message}", about = mediaId)
+                        null
+                    }
+                    if (directUrl != null) {
+                        SourceStream(
+                            url = directUrl,
+                            headers = StreamResolver.mediaHeadersFor(directUrl),
+                        )
+                    } else {
+                        try {
+                            runBlocking(about) {
+                                withTimeout(RESOLVE_TIMEOUT_MS) { SourceResolver.youtubeFallback(target) }
+                            }
+                        } catch (e: TimeoutCancellationException) {
+                            throw java.io.IOException("YouTube fallback timed out for ${target.title}", e)
+                        } ?: throw java.io.IOException(
+                            "Navidrome fallback failed for $fallbackYoutubeId and no YouTube Music match found for ${target.title}",
+                        )
+                    }
+                } else {
+                    try {
+                        runBlocking(about) {
+                            withTimeout(RESOLVE_TIMEOUT_MS) { SourceResolver.youtubeFallback(target) }
+                        }
+                    } catch (e: TimeoutCancellationException) {
+                        throw java.io.IOException("YouTube fallback timed out for ${target.title}", e)
+                    } ?: throw java.io.IOException(
+                        "Navidrome is offline and no YouTube Music fallback matched ${target.title}",
+                    )
+                }
+                NavidromePlaybackBridge.pinYouTubeFallback(
+                    mediaId = mediaId,
+                    url = fallback.url,
+                    headers = fallback.headers,
+                    format = fallback.format,
+                    fallbackVideoId = fallbackYoutubeId,
+                )
+                NerdStats.onSourceStream(mediaId, fallback.format, "YouTube")
+                NerdStats.recordSource(mediaId, "YouTube")
+                publishNavidromeTelemetry(
+                    mediaId,
+                    NavidromeRouteTelemetry(
+                        mediaId = mediaId,
+                        decision = if (directYoutube) {
+                            "YouTube Music (Fallback after Navidrome error)"
+                        } else {
+                            "YouTube Music (Micro offline — probe failed)"
+                        },
+                        probeSummary = probeSummary,
+                        streamSummary = "YouTube fallback",
+                        matchKind = NavidromeMatchKind.DIRECT,
+                        fallbackUsed = true,
+                    ),
+                )
+                return@Resolver dataSpec.buildUpon()
+                    .setUri(Uri.parse(fallback.url))
+                    .setHttpRequestHeaders(fallback.headers)
+                    .build()
+            }
             // A source-backed track is resolved by whichever source can serve
             // it, which is not necessarily the one it was queued from — see
             // [SourceResolver.resolve]. Handled ahead of the YouTube path
@@ -1964,6 +2265,18 @@ class PlaybackService : MediaLibraryService() {
             if (dataSpec.uri.getQueryParameter(DIRECT_YOUTUBE_PARAMETER) == "1") {
                 QualityUpgrade.forget(videoId)
                 StreamChoice.forget(videoId)
+                NavidromePlaybackBridge.clearMatch(videoId)
+                publishNavidromeTelemetry(
+                    videoId,
+                    NavidromeRouteTelemetry(
+                        mediaId = videoId,
+                        decision = "YouTube Music (Original version)",
+                        probeSummary = NavidromeProbe.formatSummary(),
+                        streamSummary = "YouTube Music",
+                        matchKind = null,
+                        fallbackUsed = false,
+                    ),
+                )
                 NerdStats.clearDeclared(videoId)
                 NerdStats.recordSource(videoId, "YouTube")
                 val streamUrl = try {
@@ -2047,6 +2360,32 @@ class PlaybackService : MediaLibraryService() {
             // the end of the cached bytes. Deciding afresh each time is how
             // the middle of an MP4 ended up appended to a WebM. See
             // [StreamChoice].
+            // Reuse a pinned Navidrome or YouTube fallback rendition on mid-song
+            // seeks even if StreamChoice expired or probe state flipped mid-play.
+            if (dataSpec.position > 0L) {
+                when (val pinned = NavidromePlaybackBridge.pinnedRendition(videoId)) {
+                    is NavidromePlaybackBridge.PinnedRendition.Navidrome -> {
+                        val plan = pinned.plan
+                        val sourceLabel = navidromeSourceLabel(plan)
+                        NerdStats.onSourceStream(videoId, navidromeStreamFormat(plan), sourceLabel)
+                        NerdStats.recordSource(videoId, sourceLabel)
+                        navidromeTelemetryByMediaId[videoId]?.let { publishNavidromeTelemetry(videoId, it) }
+                        return@Resolver dataSpec.buildUpon()
+                            .setUri(Uri.parse(plan.url))
+                            .setHttpRequestHeaders(emptyMap())
+                            .build()
+                    }
+                    is NavidromePlaybackBridge.PinnedRendition.YouTubeFallback -> {
+                        NerdStats.onSourceStream(videoId, pinned.format, "YouTube")
+                        NerdStats.recordSource(videoId, "YouTube")
+                        return@Resolver dataSpec.buildUpon()
+                            .setUri(Uri.parse(pinned.url))
+                            .setHttpRequestHeaders(pinned.headers)
+                            .build()
+                    }
+                    null -> Unit
+                }
+            }
             StreamChoice.of(videoId)?.let { serving ->
                 // What the stream claims to be, restated on every open rather
                 // than only on the one that chose it.
@@ -2063,12 +2402,24 @@ class PlaybackService : MediaLibraryService() {
                 // Only when the format states something. A plain YouTube choice
                 // is remembered with an empty one, and writing that over a
                 // claim some other path made would be worse than saying nothing.
-                val sourceName = serving.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
-                    ?: if (StreamChoice.isSubstitute(videoId)) "Module" else "YouTube"
+                val isNavidrome = NavidromePlaybackBridge.isConfirmedNavidromeStream(videoId)
+                val sourceName = if (isNavidrome) {
+                    NerdStats.exactSourceFor(videoId) ?: "Navidrome"
+                } else {
+                    serving.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
+                        ?: if (StreamChoice.isSubstitute(videoId)) "Module" else "YouTube"
+                }
                 if (serving.format != StreamFormat()) {
                     NerdStats.onSourceStream(videoId, serving.format, sourceName)
                 }
                 NerdStats.recordSource(videoId, sourceName)
+                if (isNavidrome) {
+                    navidromeTelemetryByMediaId[videoId]?.let { publishNavidromeTelemetry(videoId, it) }
+                    return@Resolver dataSpec.buildUpon()
+                        .setUri(Uri.parse(serving.url))
+                        .setHttpRequestHeaders(serving.headers)
+                        .build()
+                }
                 // Read-ahead can pin JioSaavn's quick 320kbps answer before
                 // this track becomes current.  It is the right answer for an
                 // immediate start, but it is not the final quality verdict:
@@ -2101,6 +2452,104 @@ class PlaybackService : MediaLibraryService() {
                     .setHttpRequestHeaders(serving.headers)
                     .build()
             }
+            // Model 2: instant local-index match for YouTube Music tracks when
+            // Navidrome is enabled and preferred. Guarded against videos,
+            // offline downloads, refused substitutes, and entries already
+            // partially cached as YouTube WebM.
+            val navidromeCacheKey = dataSpec.key ?: AudioCache.cacheKeyOf(dataSpec.uri)
+            val navidromeEligible = NavidromeConfig.isConfigured() &&
+                NavidromeConfig.enabled.value &&
+                NavidromeConfig.preferOwnedOnYouTube.value &&
+                dataSpec.uri.getQueryParameter("m") != "1" &&
+                Downloads.verifiedSavedUri(videoId) == null &&
+                !StreamChoice.substitutesRefused(videoId) &&
+                !AudioCache.heldByYouTube(navidromeCacheKey)
+            var navidromeMatchedOffline = false
+            if (navidromeEligible) {
+                val target = SourceResolver.targetIn(dataSpec.uri)
+                val match = NavidromeIndex.match(
+                    title = target.title,
+                    artist = target.artist,
+                    durationSec = target.durationSec,
+                    isrc = dataSpec.uri.getQueryParameter("isrc"),
+                )
+                if (match != null) {
+                    val probe = runBlocking(about) { NavidromeProbe.checkNow() }
+                    val probeSummary = NavidromeProbe.formatSummary(probe)
+                    if (probe.state == ProbeState.ONLINE) {
+                        val plan = NavidromeClient.buildStreamPlan(match.track, isMeteredMobileConnection())
+                        if (plan.url.isNotBlank()) {
+                            val sourceLabel = navidromeSourceLabel(plan)
+                            val format = navidromeStreamFormat(plan)
+                            NavidromePlaybackBridge.recordMatch(videoId, match.track.id)
+                            NavidromePlaybackBridge.pinNavidrome(videoId, plan)
+                            StreamChoice.remember(
+                                videoId,
+                                SourceStream(plan.url, format = format, durationSec = match.track.durationSec),
+                                substituted = true,
+                            )
+                            NerdStats.onSourceStream(videoId, format, sourceLabel)
+                            NerdStats.recordSource(videoId, sourceLabel)
+                            publishNavidromeTelemetry(
+                                videoId,
+                                NavidromeRouteTelemetry(
+                                    mediaId = videoId,
+                                    decision = if (match.kind == NavidromeMatchKind.ISRC) {
+                                        "Navidrome (Matched via ISRC)"
+                                    } else {
+                                        "Navidrome (Fuzzy match)"
+                                    },
+                                    probeSummary = probeSummary,
+                                    streamSummary = plan.detailLabel,
+                                    matchKind = match.kind,
+                                    fallbackUsed = false,
+                                ),
+                            )
+                            scope.launch {
+                                if (smartBufferFor == videoId) stopSmartBuffer()
+                                val p = player ?: return@launch
+                                if (currentPlaybackMediaId == videoId && p.isPlaying) {
+                                    submitNavidromeNowPlaying(
+                                        videoId,
+                                        p.duration.takeIf { it > 0 },
+                                        p.currentPosition.coerceAtLeast(0L),
+                                    )
+                                }
+                            }
+                            return@Resolver dataSpec.buildUpon()
+                                .setUri(Uri.parse(plan.url))
+                                .setHttpRequestHeaders(emptyMap())
+                                .build()
+                        }
+                    }
+                    NavidromePlaybackBridge.clearMatch(videoId)
+                    navidromeMatchedOffline = true
+                    publishNavidromeTelemetry(
+                        videoId,
+                        NavidromeRouteTelemetry(
+                            mediaId = videoId,
+                            decision = "YouTube Music (Micro offline — probe failed)",
+                            probeSummary = probeSummary,
+                            streamSummary = "YouTube fallback",
+                            matchKind = match.kind,
+                            fallbackUsed = true,
+                        ),
+                    )
+                } else {
+                    NavidromePlaybackBridge.clearMatch(videoId)
+                    publishNavidromeTelemetry(
+                        videoId,
+                        NavidromeRouteTelemetry(
+                            mediaId = videoId,
+                            decision = "YouTube Music (Not in Navidrome library)",
+                            probeSummary = NavidromeProbe.formatSummary(),
+                            streamSummary = "YouTube Music",
+                            matchKind = null,
+                            fallbackUsed = false,
+                        ),
+                    )
+                }
+            }
             // A track queued from YouTube may be held by a source the user
             // ranked above it — see [SourceResolver.substituteForYouTube] and
             // [raceYouTubeOrModule]. Only worth the extra lookup when
@@ -2126,6 +2575,9 @@ class PlaybackService : MediaLibraryService() {
                 // then be finished by a different file.
                 NerdStats.recordSource(videoId, "YouTube")
                 StreamChoice.remember(videoId, SourceStream(streamUrl, headers = headers), substituted = false)
+                if (navidromeMatchedOffline) {
+                    NavidromePlaybackBridge.pinYouTubeFallback(videoId, streamUrl, headers)
+                }
                 return@Resolver dataSpec.buildUpon()
                     .setUri(Uri.parse(streamUrl))
                     .setHttpRequestHeaders(headers)
@@ -2196,6 +2648,9 @@ class PlaybackService : MediaLibraryService() {
                     NerdStats.recordSource(videoId, "YouTube")
                     val headers = StreamResolver.mediaHeadersFor(won.url)
                     StreamChoice.remember(videoId, SourceStream(won.url, headers = headers), substituted = false)
+                    if (navidromeMatchedOffline) {
+                        NavidromePlaybackBridge.pinYouTubeFallback(videoId, won.url, headers)
+                    }
                     dataSpec.buildUpon()
                         .setUri(Uri.parse(won.url))
                         .setHttpRequestHeaders(headers)
@@ -2227,32 +2682,40 @@ class PlaybackService : MediaLibraryService() {
             streamResolver.resolveDataSpec(dataSpec).also { resolved ->
                 val resolvedUrl = resolved.uri.toString()
                 val mediaId = mediaIdIn(dataSpec.uri)
+                val skipSmartBuffer = dataSpec.uri.authority == "navidrome" ||
+                    NavidromePlaybackBridge.isNavidromeStreamActive(mediaId)
                 // The resolver seam is the one place where the virtual
                 // playback URI and the stream the player actually opens are
                 // both in hand. Smart Track Buffering copies exactly this
                 // stream for this URI (including forced/automatic upgrades,
                 // source-backed rows and plain URLs), and refuses to hand over
                 // a copy made from any other rendition.
-                val described = mediaId?.let { StreamChoice.of(it) }
-                    ?.takeIf { it.url == resolvedUrl }
-                    ?: QualityUpgrade.forcedStream(dataSpec.uri)
+                if (!skipSmartBuffer) {
+                    val described = mediaId?.let { StreamChoice.of(it) }
                         ?.takeIf { it.url == resolvedUrl }
-                val previousResolved = SmartTrackBuffer.resolvedStreamOf(dataSpec.uri.toString())?.url
-                SmartTrackBuffer.recordResolvedStream(
-                    playbackUri = dataSpec.uri.toString(),
-                    url = resolvedUrl,
-                    headers = resolved.httpRequestHeaders,
-                    format = described?.format,
-                    durationSec = described?.durationSec,
-                )
-                if (previousResolved != resolvedUrl) {
-                    TrackLog.d(
-                        "BitChord",
-                        "smart buffer source: ${SmartBufferProtocol.describeUrl(dataSpec.uri.toString())} -> " +
-                            "${SmartBufferProtocol.describeUrl(resolvedUrl)} " +
-                            "(${described?.format?.summary ?: "format unknown"})",
-                        about = mediaId,
+                        ?: QualityUpgrade.forcedStream(dataSpec.uri)
+                            ?.takeIf { it.url == resolvedUrl }
+                    val previousResolved = SmartTrackBuffer.resolvedStreamOf(dataSpec.uri.toString())?.url
+                    SmartTrackBuffer.recordResolvedStream(
+                        playbackUri = dataSpec.uri.toString(),
+                        url = resolvedUrl,
+                        headers = resolved.httpRequestHeaders,
+                        format = described?.format,
+                        durationSec = described?.durationSec,
                     )
+                    if (previousResolved != resolvedUrl) {
+                        TrackLog.d(
+                            "BitChord",
+                            "smart buffer source: ${SmartBufferProtocol.describeUrl(dataSpec.uri.toString())} -> " +
+                                "${SmartBufferProtocol.describeUrl(resolvedUrl)} " +
+                                "(${described?.format?.summary ?: "format unknown"})",
+                            about = mediaId,
+                        )
+                    }
+                } else if (mediaId != null) {
+                    scope.launch {
+                        if (smartBufferFor == mediaId) stopSmartBuffer()
+                    }
                 }
                 mediaId?.let {
                     StreamContainer.served(it, resolvedUrl)
@@ -2281,25 +2744,81 @@ class PlaybackService : MediaLibraryService() {
         // one, automix analysis, a share), so it never files a segment under
         // the track being buffered: that would download the next track's
         // audio as if it belonged to this one.
-        val defaultDataSourceFactory = SmartTrackBuffer.DataSourceFactory(
-            SmbDataSource.RoutingFactory(
-                DefaultDataSource.Factory(this, resolvingFactory(reopenManifests = false)),
+        fun shouldBypassForNavidrome(dataSpec: DataSpec): Boolean {
+            val uri = dataSpec.uri
+            if (uri.authority == "navidrome") return true
+            if (uri.authority != "watch") return false
+            val videoId = uri.getQueryParameter("v") ?: return false
+            if (uri.getQueryParameter(DIRECT_YOUTUBE_PARAMETER) == "1") return false
+            if (AutomixAnalysisSource.requestsYouTubeOpus(
+                    uri.getQueryParameter(AutomixAnalysisSource.OPUS_QUERY_PARAMETER),
+                )
+            ) {
+                return false
+            }
+            if (QualityUpgrade.forcedStream(uri) != null) return false
+            when (NavidromePlaybackBridge.pinnedRendition(videoId)) {
+                is NavidromePlaybackBridge.PinnedRendition.Navidrome -> return true
+                is NavidromePlaybackBridge.PinnedRendition.YouTubeFallback -> return false
+                null -> Unit
+            }
+            if (NavidromePlaybackBridge.isNavidromeStreamActive(videoId)) return true
+            if (StreamChoice.of(videoId) != null) return false
+            if (!NavidromeConfig.isConfigured() ||
+                !NavidromeConfig.enabled.value ||
+                !NavidromeConfig.preferOwnedOnYouTube.value ||
+                NavidromeProbe.status.value.state == ProbeState.OFFLINE ||
+                uri.getQueryParameter("m") == "1" ||
+                Downloads.verifiedSavedUri(videoId) != null ||
+                StreamChoice.substitutesRefused(videoId) ||
+                AudioCache.heldByYouTube(dataSpec.key ?: AudioCache.cacheKeyOf(uri))
+            ) {
+                return false
+            }
+            val target = SourceResolver.targetIn(uri)
+            return NavidromeIndex.match(
+                title = target.title,
+                artist = target.artist,
+                durationSec = target.durationSec,
+                isrc = uri.getQueryParameter("isrc"),
+            ) != null
+        }
+
+        val rawUpstreamFactory = SmbDataSource.RoutingFactory(
+            DefaultDataSource.Factory(this, resolvingFactory(reopenManifests = false)),
+        )
+        val defaultDataSourceFactory = routingDataSourceFactory(
+            bypassWhen = ::shouldBypassForNavidrome,
+            bypassFactory = rawUpstreamFactory,
+            defaultFactory = SmartTrackBuffer.DataSourceFactory(
+                rawUpstreamFactory,
+                enabled = { AppSettings.smartTrackBuffering.value },
             ),
-            enabled = { AppSettings.smartTrackBuffering.value },
         )
         AudioCache.setUpstream(defaultDataSourceFactory)
         // DsdExtractorsFactory: the stock extractors plus DSF/DFF, which Media3
         // cannot open at all. A DSD file leaves the extractor as float PCM.
-        val playbackDataSourceFactory = SmartTrackBuffer.DataSourceFactory(
-            SmbDataSource.RoutingFactory(
-                DefaultDataSource.Factory(this, resolvingFactory(reopenManifests = true)),
+        val rawPlaybackFactory = SmbDataSource.RoutingFactory(
+            DefaultDataSource.Factory(this, resolvingFactory(reopenManifests = true)),
+        )
+        val playbackDataSourceFactory = routingDataSourceFactory(
+            bypassWhen = ::shouldBypassForNavidrome,
+            bypassFactory = rawPlaybackFactory,
+            defaultFactory = SmartTrackBuffer.DataSourceFactory(
+                rawPlaybackFactory,
+                mediaIdProvider = { smartBufferFor },
+                renditionKeyProvider = { smartBufferUri },
+                enabled = { AppSettings.smartTrackBuffering.value },
             ),
-            mediaIdProvider = { smartBufferFor },
-            renditionKeyProvider = { smartBufferUri },
-            enabled = { AppSettings.smartTrackBuffering.value },
         )
         mediaSourceFactory = DefaultMediaSourceFactory(
-            MusicOnlyPlayback.holdingFactory(AudioCache.playbackFactory(playbackDataSourceFactory)),
+            MusicOnlyPlayback.holdingFactory(
+                routingDataSourceFactory(
+                    bypassWhen = ::shouldBypassForNavidrome,
+                    bypassFactory = rawPlaybackFactory,
+                    defaultFactory = AudioCache.playbackFactory(playbackDataSourceFactory),
+                ),
+            ),
             DsdExtractorsFactory(),
         )
             .setLoadErrorHandlingPolicy(PermanentAwareLoadErrorPolicy())
@@ -4925,6 +5444,20 @@ class PlaybackService : MediaLibraryService() {
             saveBoundedContextSnapshot(exoPlayer)
         }
         currentAudioInputFormat = null
+        val previousMediaId = currentPlaybackMediaId
+        if (previousMediaId != null &&
+            previousMediaId != mediaItem?.mediaId &&
+            spare?.currentMediaItem?.mediaId != previousMediaId
+        ) {
+            NavidromePlaybackBridge.clearPin(previousMediaId)
+        }
+        currentPlaybackMediaId = mediaItem?.mediaId
+        val existingNavidromeTelemetry = mediaItem?.mediaId?.let { navidromeTelemetryByMediaId[it] }
+        if (existingNavidromeTelemetry != null) {
+            NavidromeTelemetry.publish(existingNavidromeTelemetry)
+        } else {
+            NavidromeTelemetry.clear()
+        }
         NerdStats.onTrackTransition(mediaItem?.mediaId)
         // A rendition discarded and fetched again comes back under the same
         // URI, so a size measured for the last track isn't kept past it.
@@ -5078,9 +5611,18 @@ class PlaybackService : MediaLibraryService() {
         listenBrainzStartMs = if (exoPlayer.isPlaying) System.currentTimeMillis() else 0L
         listenBrainzDurationMs = durationMs
         resonanceThresholdJob?.cancel()
+        if (ended) {
+            submitNavidromeFinished(navidromeScrobbleSongId)
+        }
+        navidromeScrobbleJob?.cancel()
+        navidromeScrobbleJob = null
+        navidromeScrobbleSongId = null
+        navidromeScrobbleStartMs = 0L
+        navidromeScrobbleSubmitted = false
         if (newSong != null && exoPlayer.isPlaying) {
             submitListenBrainzPlayingNow(newSong, 0L, durationMs)
             submitResonancePlayingNow(newSong, 0L, durationMs)
+            submitNavidromeNowPlaying(newSong.videoId, durationMs, 0L)
         }
 
         // The renderer is still configured for the track that just ended at
@@ -5236,11 +5778,12 @@ class PlaybackService : MediaLibraryService() {
         if (smartBufferFor == mediaId && smartBufferJob?.isActive == true) return
         if (smartBufferFor == mediaId && SmartTrackBuffer.hasCopy(mediaId)) return
         if (mediaId in smartBufferFailed) return
-        // Local, downloaded and network-share tracks are already off the
-        // internet or are faster than copying them would be.
+        // Local, downloaded, Navidrome and network-share tracks bypass the
+        // whole-file SmartTrackBuffer pull (Navidrome streams progressively).
         when (uri.scheme) {
             "file", "content", "smb" -> return
         }
+        if (uri.authority == "navidrome" || NavidromePlaybackBridge.isNavidromeStreamActive(mediaId)) return
         if (Downloads.verifiedSavedUri(mediaId) != null) return
         // A whole copy already in the playback cache is served from disk today;
         // there is nothing left for this to add.
@@ -5282,6 +5825,9 @@ class PlaybackService : MediaLibraryService() {
                 manifestTracked += mediaId
                 return@launch
             }
+            if (uri.authority == "navidrome" || NavidromePlaybackBridge.isNavidromeStreamActive(mediaId)) {
+                return@launch
+            }
             val file = SmartTrackBuffer.download(mediaId, uriText, stream)
             if (file == null) smartBufferFailed += mediaId
             // Nothing else to do on success: the data source hands the reads
@@ -5295,6 +5841,9 @@ class PlaybackService : MediaLibraryService() {
      * rather than a second resolution that could land on another rendition.
      */
     private suspend fun smartBufferStream(mediaId: String, uri: Uri): SmartTrackBuffer.Stream? {
+        if (uri.authority == "navidrome" || NavidromePlaybackBridge.isNavidromeStreamActive(mediaId)) {
+            return null
+        }
         // The resolver seam recorded the exact stream the player is reading
         // for this playback URI, including forced/automatic upgrades and
         // source-backed rows. Copy that one rather than resolving a second
@@ -5667,6 +6216,9 @@ class PlaybackService : MediaLibraryService() {
                 QualityUpgrade.refuseUpgrades(videoId)
             }
         uri?.getQueryParameter("v")?.let(StreamChoice::forget)
+        if (uri?.authority == "navidrome") {
+            NavidromePlaybackBridge.clearPin(mediaId)
+        }
         // Read now, not after the delay: it describes the failure, and the
         // connection may be back by then.
         val networkFault = isNetworkFault(error)
@@ -5755,11 +6307,29 @@ class PlaybackService : MediaLibraryService() {
         val fallback = item.toYouTubeFallbackMediaItem() ?: return false
         val mediaId = item.mediaId
 
+        val wasNavidrome = playbackUri.authority == "navidrome" ||
+            NavidromePlaybackBridge.isConfirmedNavidromeStream(mediaId) ||
+            (videoId != null && NavidromePlaybackBridge.isConfirmedNavidromeStream(videoId))
         QualityUpgrade.forget(mediaId)
         QualityUpgrade.refuseUpgrades(mediaId)
-        videoId?.let {
-            StreamChoice.refuseSubstitutes(it)
-            StreamChoice.forget(it)
+        NavidromePlaybackBridge.clearMatch(mediaId)
+        val telemetryId = videoId ?: mediaId
+        if (videoId != null) {
+            StreamChoice.refuseSubstitutes(videoId)
+            StreamChoice.forget(videoId)
+            NavidromePlaybackBridge.clearMatch(videoId)
+        }
+        if (wasNavidrome) {
+            publishNavidromeTelemetry(
+                telemetryId,
+                NavidromeRouteTelemetry(
+                    mediaId = telemetryId,
+                    decision = "YouTube Music (Fallback after Navidrome error)",
+                    probeSummary = NavidromeProbe.formatSummary(),
+                    streamSummary = "YouTube fallback",
+                    fallbackUsed = true,
+                ),
+            )
         }
         NerdStats.clearDeclared(mediaId)
         recoveries.remove(mediaId)
@@ -5771,7 +6341,9 @@ class PlaybackService : MediaLibraryService() {
 
         scope.launch(TrackLog.about(mediaId)) {
             delay(RECOVERY_DELAY_MS)
-            withContext(Dispatchers.IO) { AudioCache.discard(playbackUri, keepComplete = keepComplete) }
+            if (playbackUri.authority != "navidrome") {
+                withContext(Dispatchers.IO) { AudioCache.discard(playbackUri, keepComplete = keepComplete) }
+            }
             withContext(Dispatchers.Main) {
                 val live = this@PlaybackService.player ?: return@withContext
                 if (live.currentMediaItem?.mediaId != mediaId) return@withContext
@@ -7455,14 +8027,21 @@ class PlaybackService : MediaLibraryService() {
             return "Unknown"
         }
 
-        // 4. Stream substitution (e.g. YouTube substituted by addon)
+        // 4. Stream substitution (e.g. YouTube substituted by addon or Navidrome)
         StreamChoice.of(id)?.let { serving ->
-            val name = serving.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
-                ?: if (StreamChoice.isSubstitute(id)) "Module" else null
+            val name = if (NavidromePlaybackBridge.isConfirmedNavidromeStream(id)) {
+                "Navidrome"
+            } else {
+                serving.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
+                    ?: if (StreamChoice.isSubstitute(id)) "Module" else null
+            }
             if (!name.isNullOrBlank()) return name
         }
 
-        // 5. Virtual bitchord://source?s=... playback URI
+        // 5. Virtual bitchord://navidrome?... or bitchord://source?s=... playback URI
+        if (uri?.authority == "navidrome") {
+            return if (NavidromePlaybackBridge.isConfirmedNavidromeStream(id)) "Navidrome" else "YouTube"
+        }
         if (uri?.authority == "source") {
             val configId = uri.getQueryParameter("s")
             val name = configId?.let { SourceRegistry.config(it)?.displayName }
@@ -8212,7 +8791,7 @@ class PlaybackService : MediaLibraryService() {
         // A track picked from an addon is that addon's or nothing, an upgrade
         // was auditioned before it was swapped in, and a revert is YouTube's
         // own audio — none of them is a substitute to measure.
-        if (uri.scheme != "bitchord" || uri.authority == "source") return
+        if (uri.scheme != "bitchord" || uri.authority == "source" || uri.authority == "navidrome") return
         if (QualityUpgrade.cacheTag(uri) != null) return
         val key = uri.toString()
         if (key == lengthCheckedUri) return
@@ -9655,6 +10234,162 @@ class PlaybackService : MediaLibraryService() {
                 AppSettings.resonanceApiKey.value,
             )
 
+    private fun isMeteredMobileConnection(): Boolean {
+        val manager = getSystemService(ConnectivityManager::class.java)
+            ?: return AppSettings.meteredConnection.value == true
+        val active = runCatching { manager.activeNetwork }.getOrNull() ?: return false
+        return runCatching { manager.isActiveNetworkMetered }.getOrDefault(false)
+    }
+
+    private fun navidromeSourceLabel(plan: NavidromeStreamPlan): String =
+        if (plan.isTranscoded) "Navidrome (Opus 256k)" else "Navidrome"
+
+    private fun navidromeStreamFormat(plan: NavidromeStreamPlan): StreamFormat =
+        if (plan.isTranscoded) {
+            StreamFormat(codec = "opus", kbps = 256)
+        } else {
+            StreamFormat(
+                codec = plan.track.suffix.lowercase(Locale.ROOT).ifBlank { "flac" },
+                kbps = plan.track.bitRateKbps,
+            )
+        }
+
+    private fun publishNavidromeTelemetry(mediaId: String, telemetry: NavidromeRouteTelemetry) {
+        if (navidromeTelemetryByMediaId.size >= 256) {
+            navidromeTelemetryByMediaId.clear()
+        }
+        navidromeTelemetryByMediaId[mediaId] = telemetry
+        if (currentPlaybackMediaId == mediaId) {
+            NavidromeTelemetry.publish(telemetry)
+        }
+    }
+
+    private fun navidromeSongIdFor(mediaId: String?): String? {
+        if (mediaId == null) return null
+        if (!NavidromePlaybackBridge.isConfirmedNavidromeStream(mediaId)) return null
+        return NavidromeIndex.songIdFromKey(mediaId) ?: NavidromePlaybackBridge.matchedSongId(mediaId)
+    }
+
+    private fun submitNavidromeNowPlaying(mediaId: String?, durationMs: Long?, positionMs: Long) {
+        if (!NavidromeConfig.isConfigured() || !NavidromeConfig.enabled.value) return
+        if (NavidromeProbe.status.value.state != ProbeState.ONLINE) return
+        val songId = navidromeSongIdFor(mediaId) ?: return
+        if (navidromeScrobbleSongId != songId || navidromeScrobbleStartMs == 0L) {
+            navidromeScrobbleSongId = songId
+            navidromeScrobbleStartMs = System.currentTimeMillis()
+            navidromeScrobbleSubmitted = false
+            scope.launch { NavidromeClient.scrobble(songId, submission = false) }
+        }
+        scheduleNavidromeScrobbleThreshold(mediaId, songId, positionMs, durationMs)
+    }
+
+    private fun scheduleNavidromeScrobbleThreshold(
+        mediaId: String?,
+        songId: String,
+        positionMs: Long,
+        durationMs: Long?,
+    ) {
+        if (navidromeScrobbleSubmitted || mediaId == null) return
+        navidromeScrobbleJob?.cancel()
+        if (durationMs == null || durationMs <= 0L) {
+            navidromeScrobbleJob = scope.launch {
+                delay(RESONANCE_THRESHOLD_RETRY_MS)
+                val p = player ?: return@launch
+                if (currentPlaybackMediaId == mediaId && p.isPlaying) {
+                    scheduleNavidromeScrobbleThreshold(
+                        mediaId = mediaId,
+                        songId = songId,
+                        positionMs = p.currentPosition.coerceAtLeast(0L),
+                        durationMs = p.duration.takeIf { it > 0 },
+                    )
+                }
+            }
+            return
+        }
+        if (durationMs < 30_000L) return
+        val thresholdMs = minOf(durationMs / 2L, 240_000L)
+        val remaining = thresholdMs - positionMs.coerceAtLeast(0L)
+        if (remaining <= 0L) {
+            submitNavidromeFinished(songId)
+            return
+        }
+        navidromeScrobbleJob = scope.launch {
+            delay(remaining)
+            val p = player ?: return@launch
+            val pos = p.currentPosition.coerceAtLeast(0L)
+            if (currentPlaybackMediaId == mediaId && p.isPlaying && pos >= thresholdMs) {
+                submitNavidromeFinished(songId)
+            } else if (currentPlaybackMediaId == mediaId && p.isPlaying) {
+                scheduleNavidromeScrobbleThreshold(mediaId, songId, pos, p.duration.takeIf { it > 0 })
+            }
+        }
+    }
+
+    private fun submitNavidromeFinished(songId: String?) {
+        val id = songId ?: return
+        val isCurrentPlay = navidromeScrobbleSongId == id
+        val playStartMs = if (isCurrentPlay) navidromeScrobbleStartMs else 0L
+        if (isCurrentPlay && navidromeScrobbleSubmitted) return
+        val key = "$id:$playStartMs"
+        if (!navidromeScrobbleInFlight.add(key)) return
+        if (!NavidromeConfig.isConfigured() || !NavidromeConfig.enabled.value ||
+            NavidromeProbe.status.value.state != ProbeState.ONLINE
+        ) {
+            navidromeScrobbleInFlight.remove(key)
+            return
+        }
+        navidromeScrobbleJob?.cancel()
+        navidromeScrobbleJob = null
+        scope.launch {
+            try {
+                val result = NavidromeClient.scrobble(id, submission = true)
+                if (result.isSuccess) {
+                    if (navidromeScrobbleSongId == id && navidromeScrobbleStartMs == playStartMs) {
+                        navidromeScrobbleSubmitted = true
+                    }
+                } else {
+                    TrackLog.w("Navidrome", "scrobble submit failed for $id: ${result.exceptionOrNull()?.message}")
+                }
+            } finally {
+                navidromeScrobbleInFlight.remove(key)
+            }
+        }
+    }
+
+    private fun routingDataSourceFactory(
+        bypassWhen: (DataSpec) -> Boolean,
+        bypassFactory: DataSource.Factory,
+        defaultFactory: DataSource.Factory,
+    ): DataSource.Factory = DataSource.Factory {
+        val bypassDs = bypassFactory.createDataSource()
+        val defaultDs = defaultFactory.createDataSource()
+        object : DataSource {
+            private var activeDs: DataSource = defaultDs
+
+            override fun addTransferListener(transferListener: TransferListener) {
+                bypassDs.addTransferListener(transferListener)
+                defaultDs.addTransferListener(transferListener)
+            }
+
+            override fun open(dataSpec: DataSpec): Long {
+                activeDs = if (bypassWhen(dataSpec)) bypassDs else defaultDs
+                return activeDs.open(dataSpec)
+            }
+
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+                activeDs.read(buffer, offset, length)
+
+            override fun getUri(): Uri? = activeDs.uri
+
+            override fun getResponseHeaders(): Map<String, List<String>> =
+                activeDs.responseHeaders
+
+            override fun close() {
+                activeDs.close()
+            }
+        }
+    }
+
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? =
         mediaSession
 
@@ -9721,6 +10456,12 @@ class PlaybackService : MediaLibraryService() {
         smartBufferJob = null
         smartBufferFor = null
         smartBufferUri = null
+        navidromeScrobbleJob?.cancel()
+        navidromeScrobbleJob = null
+        navidromeScrobbleInFlight.clear()
+        navidromeTelemetryByMediaId.clear()
+        NavidromePlaybackBridge.clearAll()
+        NavidromeTelemetry.clear()
         trackAnalyzer.release()
         loudnessRetryJob?.cancel()
         // The YouTube Music history entry for whatever was playing, closed out

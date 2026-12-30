@@ -130,7 +130,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.music.bitchord.connect.LanConnect
 import com.music.bitchord.auth.DiscordLoginScreen
 import com.music.bitchord.auth.SpotifyLoginScreen
 import com.music.bitchord.auth.WebSessionMode
@@ -327,6 +329,8 @@ import com.music.bitchord.ui.components.UpdateAvailableDialog
 import com.music.bitchord.ui.components.WebDavConflictAlert
 import com.music.bitchord.ui.components.FieldConfig
 import com.music.bitchord.ui.icons.BitChordIcons
+import com.music.bitchord.ui.icons.SfIcons
+import com.music.bitchord.ui.network.NetworkScreen
 import androidx.media3.common.Player
 import com.music.bitchord.data.YtMusicRepository
 import com.music.bitchord.data.TopPicks
@@ -335,6 +339,8 @@ import com.music.bitchord.data.model.TopPickKind
 import com.music.bitchord.data.model.TopPickMood
 import com.music.bitchord.ui.screens.MoodGridPage
 import com.music.bitchord.ui.player.NowPlayingScreen
+import com.music.bitchord.ui.player.AndroidPlayerHost
+import com.music.bitchord.ui.player.PlayerPlatform
 import com.music.bitchord.ui.player.QueueAutoMixPill
 import com.music.bitchord.playback.audio.bitperfect.BitPerfectOutput
 import com.music.bitchord.ui.player.rememberMiniAutoMixArtwork
@@ -463,6 +469,7 @@ class MainActivity : AppCompatActivity() {
         JamInviteLink.consume(intent)
         // Likewise for a link tapped or shared from another app — see [MusicLink].
         MusicLink.consume(intent)
+        handleConnectPairIntent(intent)
         setContent {
             val theme by AppSettings.themeMode.collectAsStateWithLifecycle()
             val appFont by AppSettings.appFont.collectAsStateWithLifecycle()
@@ -570,6 +577,34 @@ class MainActivity : AppCompatActivity() {
         PlayerDeepLink.consume(intent)
         JamInviteLink.consume(intent)
         MusicLink.consume(intent)
+        handleConnectPairIntent(intent)
+    }
+
+    /** Handles `bitchord-connect://pair?...` links scanned by the camera app. */
+    private fun handleConnectPairIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val uri = intent.data ?: return
+        val invite = LanConnect.parsePairUri(uri) ?: return
+        intent.data = null
+        val targetLabel = invite.name?.takeIf { it.isNotBlank() } ?: invite.host
+        lifecycleScope.launch {
+            LanConnect.knockPc(invite.host, invite.port, invite.token).fold(
+                onSuccess = {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Pairing with $targetLabel…",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                },
+                onFailure = { error ->
+                    Toast.makeText(
+                        this@MainActivity,
+                        error.message?.takeIf { it.isNotBlank() } ?: "Couldn't pair with $targetLabel",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                },
+            )
+        }
     }
 }
 
@@ -1008,6 +1043,19 @@ private fun BitChordApp(
             navigator.pushAll(AppRoute.Settings, AppRoute.ListenTogether)
         }
     }
+    DisposableEffect(Unit) {
+        val androidHost = PlayerPlatform.host as? AndroidPlayerHost
+        androidHost?.openConnectHandler = {
+            dismissPlayer()
+            replayStory = null
+            showReplayShare = false
+            webSession = null
+            navigator.reset(AppRoute.Settings, AppRoute.Connect)
+        }
+        onDispose {
+            androidHost?.openConnectHandler = null
+        }
+    }
     val account by viewModel.account.collectAsStateWithLifecycle()
     val selectedChannelName by viewModel.selectedChannelName.collectAsStateWithLifecycle()
     val googleAccounts by viewModel.googleAccounts.collectAsStateWithLifecycle()
@@ -1312,12 +1360,14 @@ private fun BitChordApp(
     val libraryShowAllGridState = rememberLazyGridState()
     val moodsGridState = rememberLazyGridState()
     val searchListState = rememberLazyListState()
+    val networkListState = rememberLazyListState()
     val mixesListState = rememberLazyListState()
     val currentListState = when (selectedTab) {
         TAB_HOME -> homeListState
         TAB_EXPLORE -> if (selectedMoodGenre == null) exploreListState else moodGenreListState
         TAB_RADIO -> mixesListState
         TAB_LIBRARY -> libraryListState
+        TAB_NETWORK -> networkListState
         else -> searchListState
     }
 
@@ -1447,6 +1497,7 @@ private fun BitChordApp(
             BottomTab(exploreLabel, BitChordIcons.TabExplore),
             BottomTab(radioLabel, BitChordIcons.TabRadio),
             BottomTab(libraryLabel, BitChordIcons.TabLibrary),
+            BottomTab("Network", SfIcons.Dns),
             BottomTab(searchLabel, BitChordIcons.TabSearch),
         )
     }
@@ -3017,7 +3068,11 @@ private fun BitChordApp(
                     PlaybackSourceType.BROWSE -> {
                         val id = sourceId ?: return@openSource
                         viewModel.closeMoodGenre()
-                        viewModel.openDetail(id, sourceTitle)
+                        if (id == NAVIDROME_SOURCE_ID) {
+                            selectedTab = TAB_NETWORK
+                        } else {
+                            viewModel.openDetail(id, sourceTitle)
+                        }
                     }
                     PlaybackSourceType.HOME -> {
                         viewModel.closeMoodGenre()
@@ -4024,6 +4079,33 @@ private fun BitChordApp(
                                     pullState = mixesPull,
                                     contentPadding = listPadding,
                                 )
+                                TAB_NETWORK -> NetworkScreen(
+                                    contentPadding = listPadding,
+                                    hazeState = hazeState,
+                                    currentMediaId = player.song?.videoId,
+                                    onPlayTracks = { tracks, startIndex, shuffle ->
+                                        if (tracks.isNotEmpty()) {
+                                            val safeIndex = if (shuffle) {
+                                                QueueShuffle.enableForNextQueue()
+                                                tracks.indices.random()
+                                            } else {
+                                                QueueShuffle.disableForNextQueue()
+                                                startIndex.coerceIn(0, tracks.lastIndex)
+                                            }
+                                            playFrom(
+                                                tracks,
+                                                safeIndex,
+                                                QueueSource(
+                                                    title = tracks[safeIndex].playbackSource ?: "Network",
+                                                    type = PlaybackSourceType.BROWSE,
+                                                    id = NAVIDROME_SOURCE_ID,
+                                                ),
+                                            )
+                                        }
+                                    },
+                                    onPlayNext = playNext,
+                                    onAddToQueue = addToQueue,
+                                )
                                 else -> LibraryScreen(
                                     signedIn = signedIn,
                                     state = libraryState,
@@ -4528,7 +4610,7 @@ private fun BitChordApp(
                     val onActiveTabTap: () -> Unit = fun() {
                         // Capture overlay state at tap time, before any navigation handler clears it.
                         if (route != null || detail != null || selectedMoodGenre != null) return
-                        if (selectedTab == TAB_SEARCH) return
+                        if (selectedTab == TAB_SEARCH || selectedTab == TAB_NETWORK) return
                         haptics.play(Haptic.Select)
                         scrollJob?.cancel()
                         scrollJob = scrollScope.launch {
@@ -6809,7 +6891,9 @@ private const val TAB_HOME = 0
 private const val TAB_EXPLORE = 1
 private const val TAB_RADIO = 2
 private const val TAB_LIBRARY = 3
-private const val TAB_SEARCH = 4
+private const val TAB_NETWORK = 4
+private const val TAB_SEARCH = 5
+private const val NAVIDROME_SOURCE_ID = "navidrome"
 
 /**
  * Smoothly scroll a LazyList back to the top with eased deceleration.

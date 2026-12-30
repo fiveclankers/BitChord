@@ -36,6 +36,9 @@ import com.music.bitchord.playback.OriginalVersion
 import com.music.bitchord.data.innertube.Innertube
 import com.music.bitchord.data.innertube.AndroidStreamHooks
 import com.music.bitchord.data.listentogether.ListenTogether
+import com.music.bitchord.data.navidrome.NavidromeConfig
+import com.music.bitchord.data.navidrome.NavidromeIndex
+import com.music.bitchord.data.navidrome.NavidromeProbe
 import com.music.bitchord.data.scrobbling.LastFM
 import com.music.bitchord.data.scrobbling.ScrobbleRetry
 import com.music.bitchord.data.settings.AppSettings
@@ -207,6 +210,12 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // One cache directory can only be opened once per process, and
         // PlaybackService shares this one — so it's opened here, not there.
         AudioCache.init(this)
+        // Navidrome (OpenSubsonic) configuration, cached library index and
+        // health probe. Kept in order so the index and probe read loaded
+        // credentials immediately.
+        NavidromeConfig.init(this)
+        NavidromeIndex.init(this)
+        NavidromeProbe.init(this)
         // The offscreen WebView that mints a Spotify access token from the
         // listener's own session cookie needs a Context, and nothing in the
         // suspend call chain that reaches it (a track's canvas lookup) has
@@ -252,6 +261,10 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         CoroutineScope(Dispatchers.IO).launch {
             Downloads.reclaimOrphanedPackages(this@BitChordApplication)
             Downloads.reclaimOrphanedArtwork(this@BitChordApplication)
+            if (NavidromeConfig.isConfigured() && NavidromeConfig.enabled.value) {
+                launch { NavidromeProbe.checkNow() }
+                launch { NavidromeIndex.syncNow() }
+            }
         }
         // Listens queued before the app was killed go out now rather than
         // waiting for the next play to trigger a flush. Off the joined thread:

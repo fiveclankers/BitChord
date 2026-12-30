@@ -216,6 +216,15 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
 
     override fun selectConnectOutput(id: String) = LanConnect.selectPeer(id)
 
+    @Volatile
+    internal var openConnectHandler: (() -> Unit)? = null
+
+    override val canOpenConnect: Boolean get() = openConnectHandler != null
+
+    override fun openConnect() {
+        openConnectHandler?.invoke()
+    }
+
     override val watchOutput: StateFlow<WatchOutputUi> by lazy {
         WearBridge.watchOutput
             .map { WatchOutputUi(available = it.available, name = it.name, active = it.active) }

@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Tune
@@ -62,7 +63,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.R
+import com.music.bitchord.connect.LanConnect
 import com.music.bitchord.data.NerdStats
+import com.music.bitchord.data.navidrome.NavidromeConfig
+import com.music.bitchord.data.navidrome.NavidromeProbe
+import com.music.bitchord.data.navidrome.NavidromeTelemetry
+import com.music.bitchord.data.navidrome.ProbeState
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.AudioOutputStatus
 import com.music.bitchord.playback.AudioRouting
@@ -191,6 +197,18 @@ fun AudioPipelineDialog(
     val spatialAudio by AppSettings.spatialAudio.collectAsStateWithLifecycle()
     val loudnessNormalization by AppSettings.loudnessNormalization.collectAsStateWithLifecycle()
 
+    val navidromeServerUrl by NavidromeConfig.serverUrl.collectAsStateWithLifecycle()
+    val navidromeUsername by NavidromeConfig.username.collectAsStateWithLifecycle()
+    val navidromeEnabled by NavidromeConfig.enabled.collectAsStateWithLifecycle()
+    val navidromeProbe by NavidromeProbe.status.collectAsStateWithLifecycle()
+    val navidromeTelemetry by NavidromeTelemetry.current.collectAsStateWithLifecycle()
+    val navidromeConfigured = remember(navidromeServerUrl, navidromeUsername, navidromeEnabled) {
+        NavidromeConfig.isConfigured()
+    }
+    val speakerPeerId by LanConnect.speakerPeer.collectAsStateWithLifecycle()
+    val connectPeers by LanConnect.peers.collectAsStateWithLifecycle()
+    val connectPaired by LanConnect.paired.collectAsStateWithLifecycle()
+
     val context = LocalContext.current
     val density = LocalDensity.current
     val isReducedMotion = remember(context) {
@@ -277,6 +295,38 @@ fun AudioPipelineDialog(
                 .fillMaxWidth()
                 .onGloballyPositioned { columnCoordinates = it },
         ) {
+            // 0. Source & Route telemetry (above Stage 0 so the 5-stage signal bus stays unchanged)
+            val showSourceRoute = navidromeConfigured || navidromeTelemetry != null || speakerPeerId != null
+            if (showSourceRoute) {
+                val telemetry = navidromeTelemetry
+                val probeSummary = if (navidromeProbe.state != ProbeState.UNKNOWN) {
+                    NavidromeProbe.formatSummary(navidromeProbe)
+                } else {
+                    telemetry?.probeSummary?.takeIf { it.isNotBlank() }
+                        ?: NavidromeProbe.formatSummary(navidromeProbe)
+                }
+                val playbackTarget = if (speakerPeerId != null) {
+                    connectPeers.firstOrNull { it.id == speakerPeerId }?.name
+                        ?: connectPaired.firstOrNull { it.id == speakerPeerId }?.name
+                        ?: "Connected PC"
+                } else {
+                    "This phone"
+                }
+                PipelineRule()
+                SourceRouteSection(icon = Icons.Rounded.Cloud, title = "Source & Route") {
+                    telemetry?.decision?.takeIf { it.isNotBlank() }?.let {
+                        PipelineRow("Route", it)
+                    }
+                    if (navidromeConfigured || telemetry != null) {
+                        PipelineRow("Server Probe", probeSummary)
+                    }
+                    telemetry?.streamSummary?.takeIf { it.isNotBlank() }?.let {
+                        PipelineRow("Stream", it)
+                    }
+                    PipelineRow("Playback Target", playbackTarget)
+                }
+            }
+
             // 1. Track Info Stage
             val sourceName = nerdStats?.sourceName ?: "—"
             // DSD is the one source whose own rate is not the rate the
@@ -811,6 +861,47 @@ private fun calculateStageActivation(
     } else 1f
 
     return (raw * absorption * flowAlpha).coerceIn(0f, 1f)
+}
+
+/** Non-bus header section above Track Info for source routing and playback target telemetry. */
+@Composable
+private fun SourceRouteSection(
+    icon: ImageVector,
+    title: String,
+    content: @Composable () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 14.dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
+    ) {
+        Box(
+            modifier = Modifier.size(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = PIPELINE_ICON_TINT,
+                modifier = Modifier.size(15.dp),
+            )
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title.uppercase(),
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.W600,
+                    letterSpacing = 0.5.sp,
+                ),
+                color = Color.White.copy(alpha = 0.72f),
+                modifier = Modifier.padding(top = 3.dp),
+            )
+            Spacer(Modifier.height(7.dp))
+            content()
+        }
+    }
 }
 
 /** One pipeline stage: an icon, its title, and the label/value rows under it. */
