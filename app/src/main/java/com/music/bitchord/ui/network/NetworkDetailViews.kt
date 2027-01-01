@@ -38,6 +38,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,7 +62,30 @@ import com.music.bitchord.ui.components.PAGE_GUTTER
 import com.music.bitchord.ui.components.ROW_DIVIDER_INSET
 import com.music.bitchord.ui.components.thumbnailBorder
 import com.music.bitchord.ui.icons.SfIcons
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
+
+// Building a queue computes an authenticated cover URL for each track. Keep it
+// off the render thread and cancel pending work when the displayed list changes.
+@Composable
+private fun rememberDetailPlayback(
+    tracks: List<NavidromeTrack>,
+    play: (List<Song>, Int, Boolean) -> Unit,
+): (Int, Boolean) -> Unit = key(tracks) {
+    val scope = rememberCoroutineScope()
+    val currentPlay by rememberUpdatedState(play)
+    var pending by remember { mutableStateOf<Job?>(null) }
+    val start: (Int, Boolean) -> Unit = { index, shuffle ->
+        pending?.cancel()
+        pending = scope.launch {
+            val songs = withContext(Dispatchers.Default) { tracks.map { it.toBitChordSong() } }
+            currentPlay(songs, index, shuffle)
+        }
+    }
+    start
+}
 
 @Composable
 internal fun PlaylistDetailView(
@@ -108,7 +133,7 @@ internal fun PlaylistDetailView(
         loading = false
     }
 
-    val songs = remember(loadedTracks) { loadedTracks.map { it.toBitChordSong() } }
+    val startPlayback = rememberDetailPlayback(loadedTracks, onPlayTracks)
     val artUrl = remember(playlist.coverArtId) {
         NavidromeIndex.coverArtUrl(playlist.coverArtId, CARD_ART_PX)
     }
@@ -193,9 +218,9 @@ internal fun PlaylistDetailView(
                 isSmartBadge = playlist.isSmart,
                 circularArt = false,
                 notice = "Showing cached tracks while offline".takeIf { usedCachedFallback },
-                hasTracks = songs.isNotEmpty(),
-                onPlay = { onPlayTracks(songs, 0, false) },
-                onShuffle = { onPlayTracks(songs, 0, true) },
+                hasTracks = loadedTracks.isNotEmpty(),
+                onPlay = { startPlayback(0, false) },
+                onShuffle = { startPlayback(0, true) },
             )
         }
 
@@ -220,13 +245,12 @@ internal fun PlaylistDetailView(
                 key = { index, track -> "pl-${playlist.id}-${track.id}-$index" },
             ) { index, track ->
                 val isCurrent = currentMediaId != null && currentMediaId == NavidromeIndex.trackKey(track.id)
-                val song = songs[index]
                 NavidromeTrackRow(
                     track = track,
                     isCurrent = isCurrent,
-                    onClick = { onPlayTracks(songs, index, false) },
-                    onPlayNext = { onPlayNext(song) },
-                    onAddToQueue = { onAddToQueue(song) },
+                    onClick = { startPlayback(index, false) },
+                    onPlayNext = { onPlayNext(track.toBitChordSong()) },
+                    onAddToQueue = { onAddToQueue(track.toBitChordSong()) },
                     onAddToPlaylist = { onAddToPlaylist(track) },
                     onRemoveFromPlaylist = if (playlist.isSmart) {
                         null
@@ -304,7 +328,7 @@ internal fun AlbumDetailView(
     onAddToPlaylist: (NavidromeTrack) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val songs = remember(album.tracks) { album.tracks.map { it.toBitChordSong() } }
+    val startPlayback = rememberDetailPlayback(album.tracks, onPlayTracks)
     val artUrl = remember(album.coverArtId) {
         NavidromeIndex.coverArtUrl(album.coverArtId, CARD_ART_PX)
     }
@@ -331,9 +355,9 @@ internal fun AlbumDetailView(
                 isSmartBadge = false,
                 circularArt = false,
                 notice = null,
-                hasTracks = songs.isNotEmpty(),
-                onPlay = { onPlayTracks(songs, 0, false) },
-                onShuffle = { onPlayTracks(songs, 0, true) },
+                hasTracks = album.tracks.isNotEmpty(),
+                onPlay = { startPlayback(0, false) },
+                onShuffle = { startPlayback(0, true) },
             )
         }
 
@@ -342,14 +366,13 @@ internal fun AlbumDetailView(
             key = { index, track -> "alb-${album.key}-${track.id}-$index" },
         ) { index, track ->
             val isCurrent = currentMediaId != null && currentMediaId == NavidromeIndex.trackKey(track.id)
-            val song = songs[index]
             NavidromeTrackRow(
                 track = track,
                 isCurrent = isCurrent,
                 trackNumber = index + 1,
-                onClick = { onPlayTracks(songs, index, false) },
-                onPlayNext = { onPlayNext(song) },
-                onAddToQueue = { onAddToQueue(song) },
+                onClick = { startPlayback(index, false) },
+                onPlayNext = { onPlayNext(track.toBitChordSong()) },
+                onAddToQueue = { onAddToQueue(track.toBitChordSong()) },
                 onAddToPlaylist = { onAddToPlaylist(track) },
             )
             if (index < album.tracks.lastIndex) {
@@ -375,7 +398,7 @@ internal fun ArtistDetailView(
     onAddToPlaylist: (NavidromeTrack) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val songs = remember(artist.tracks) { artist.tracks.map { it.toBitChordSong() } }
+    val startPlayback = rememberDetailPlayback(artist.tracks, onPlayTracks)
     val artUrl = remember(artist.coverArtId) {
         NavidromeIndex.coverArtUrl(artist.coverArtId, CARD_ART_PX)
     }
@@ -402,9 +425,9 @@ internal fun ArtistDetailView(
                 isSmartBadge = false,
                 circularArt = true,
                 notice = null,
-                hasTracks = songs.isNotEmpty(),
-                onPlay = { onPlayTracks(songs, 0, false) },
-                onShuffle = { onPlayTracks(songs, 0, true) },
+                hasTracks = artist.tracks.isNotEmpty(),
+                onPlay = { startPlayback(0, false) },
+                onShuffle = { startPlayback(0, true) },
             )
         }
 
@@ -413,13 +436,12 @@ internal fun ArtistDetailView(
             key = { index, track -> "art-${artist.key}-${track.id}-$index" },
         ) { index, track ->
             val isCurrent = currentMediaId != null && currentMediaId == NavidromeIndex.trackKey(track.id)
-            val song = songs[index]
             NavidromeTrackRow(
                 track = track,
                 isCurrent = isCurrent,
-                onClick = { onPlayTracks(songs, index, false) },
-                onPlayNext = { onPlayNext(song) },
-                onAddToQueue = { onAddToQueue(song) },
+                onClick = { startPlayback(index, false) },
+                onPlayNext = { onPlayNext(track.toBitChordSong()) },
+                onAddToQueue = { onAddToQueue(track.toBitChordSong()) },
                 onAddToPlaylist = { onAddToPlaylist(track) },
             )
             if (index < artist.tracks.lastIndex) {

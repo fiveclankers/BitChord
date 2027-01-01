@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="network_layout_options">Layout &amp; display</string>
+    <string name="network_layout_section_view">View mode</string>
+    <string name="network_layout_view_for_tab">Applied to %1$s</string>
+    <string name="network_layout_view_list">List</string>
+    <string name="network_layout_view_grid">Grid</string>
+    <string name="network_layout_section_size">Card &amp; row size</string>
+    <string name="network_layout_size_compact">Compact</string>
+    <string name="network_layout_size_medium">Medium</string>
+    <string name="network_layout_size_large">Large</string>
+    <string name="network_layout_size_compact_hint">Fit more music on screen.</string>
+    <string name="network_layout_size_medium_hint">Match the Library layout.</string>
+    <string name="network_layout_size_large_hint">Give artwork more space.</string>
+    <string name="network_layout_section_details">Row details</string>
+    <string name="network_layout_show_quality_badges">Show format &amp; bitrate badges</string>
+    <string name="network_layout_show_quality_badges_subtitle">Include file size when available.</string>
+    <string name="network_layout_reset">Reset to defaults</string>
+    <string name="network_layout_play_all">Play all</string>
+    <string name="network_layout_shuffle_all">Shuffle all</string>
+    <string name="network_layout_server_settings">Navidrome settings</string>
+    <string name="network_layout_server_paused">Navidrome sync is paused. Showing cached library.</string>
+    <string name="network_layout_server_offline">Server unreachable. Showing cached library.</string>
+    <string name="network_layout_more_options">More options</string>
+    <string name="network_layout_add_to_navidrome_playlist">Add to Navidrome playlist</string>
+    <string name="network_layout_filtered_count">%1$d of %2$s</string>
+    <string name="network_layout_syncing_songs">Syncing songs from Navidrome…</string>
+    <string name="network_layout_syncing_albums">Syncing albums from Navidrome…</string>
+    <string name="network_layout_syncing_artists">Syncing artists from Navidrome…</string>
+    <string name="network_layout_syncing_playlists">Syncing playlists from Navidrome…</string>
+    <string name="network_layout_empty_songs">No songs cached yet.</string>
+    <string name="network_layout_empty_albums">No albums cached yet.</string>
+    <string name="network_layout_empty_artists">No artists cached yet.</string>
+    <string name="network_layout_empty_playlists">No playlists cached yet.</string>
+    <string name="network_layout_no_songs_match">No songs match “%1$s”</string>
+    <string name="network_layout_no_albums_match">No albums match “%1$s”</string>
+    <string name="network_layout_no_artists_match">No artists match “%1$s”</string>
+    <string name="network_layout_no_playlists_match">No playlists match “%1$s”</string>
+    <plurals name="network_layout_playlist_count">
+        <item quantity="one">%1$d playlist</item>
+        <item quantity="other">%1$d playlists</item>
+    </plurals>
+</resources>

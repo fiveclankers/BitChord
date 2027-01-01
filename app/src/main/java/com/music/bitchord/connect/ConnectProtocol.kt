@@ -140,6 +140,8 @@ data class Queue(
     /** A window of the queue: [index] is the playing track's place in it. */
     val tracks: List<ConnectTrack>,
     val index: Int,
+    /** Only controllers send edits. Speaker reports are snapshots. */
+    val edit: Boolean = false,
 ) : ConnectMessage
 
 /** "Play this here": the sender stops being the speaker and becomes the remote. */
@@ -176,6 +178,8 @@ data class Control(
     val shuffle: Boolean? = null,
     /** autoplay: AutoPlay on or off; a setting both devices share, sent whenever either changes it. */
     val autoplay: Boolean? = null,
+    /** Portable songs to append without interrupting the current song. */
+    val tracks: List<ConnectTrack> = emptyList(),
 ) : ConnectMessage
 
 /** The sender has taken the music back; the receiver stops being the speaker. */

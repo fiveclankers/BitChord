@@ -72,7 +72,6 @@ import androidx.compose.ui.unit.sp
 import com.music.bitchord.R
 import com.music.bitchord.sharedui.resources.Res
 import com.music.bitchord.sharedui.resources.ic_google_g
-import com.music.bitchord.sharedui.resources.ic_logo
 import org.jetbrains.compose.resources.painterResource
 import com.music.bitchord.ui.icons.BitChordIcons
 import com.music.bitchord.ui.player.MeshGradientBackground
@@ -220,9 +219,9 @@ private fun ColumnScope.NamePage(
         Column {
             Spacer(Modifier.height(56.dp))
             Image(
-                painter = painterResource(Res.drawable.ic_logo),
+                painter = androidx.compose.ui.res.painterResource(R.drawable.ic_logo),
                 contentDescription = null,
-                modifier = Modifier.size(width = 46.dp, height = 30.dp),
+                modifier = Modifier.size(42.dp),
             )
         }
     }
@@ -279,9 +278,15 @@ private fun ColumnScope.ConnectPage(
     Spacer(Modifier.weight(1f))
 
     PillButton(
+        label = stringResource(R.string.onboarding_skip_sign_in),
+        onClick = onSkip,
+        primary = true,
+    )
+    Spacer(Modifier.height(12.dp))
+    PillButton(
         label = stringResource(R.string.onboarding_sign_in_google),
         onClick = onSignIn,
-        primary = true,
+        primary = false,
         leading = {
             Image(
                 painter = painterResource(Res.drawable.ic_google_g),
@@ -289,12 +294,6 @@ private fun ColumnScope.ConnectPage(
                 modifier = Modifier.size(20.dp),
             )
         },
-    )
-    Spacer(Modifier.height(12.dp))
-    PillButton(
-        label = stringResource(R.string.onboarding_skip_sign_in),
-        onClick = onSkip,
-        primary = false,
     )
     Spacer(Modifier.height(16.dp))
 }

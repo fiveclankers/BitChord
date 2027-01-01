@@ -206,6 +206,8 @@ import com.music.bitchord.ui.screens.PartyServerEditor
 import com.music.bitchord.ui.screens.SignatureApiEditor
 import com.music.bitchord.ui.components.GlobalProxyEditorAlert
 import com.music.bitchord.ui.components.SourceProxyEditorAlert
+import com.music.bitchord.ui.screens.SettingsGroup
+import com.music.bitchord.ui.screens.SettingsRow
 import com.music.bitchord.ui.screens.SettingsScreen
 import com.music.bitchord.ui.screens.SourceEditorAlert
 import com.music.bitchord.ui.screens.SourcesScreen
@@ -645,7 +647,7 @@ private fun BitChordApp(
     // rather than inside the bar because the page's scroll is what drives it,
     // and the page is a sibling of the bar rather than a child.
     val navBarScroll = rememberFloatingTabBarScrollConnection()
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(TAB_NETWORK) }
     // Explore loads the first time it's shown, not at launch beside Home.
     LaunchedEffect(selectedTab) {
         if (selectedTab == TAB_EXPLORE) viewModel.onExploreShown()
@@ -1365,7 +1367,6 @@ private fun BitChordApp(
     val currentListState = when (selectedTab) {
         TAB_HOME -> homeListState
         TAB_EXPLORE -> if (selectedMoodGenre == null) exploreListState else moodGenreListState
-        TAB_RADIO -> mixesListState
         TAB_LIBRARY -> libraryListState
         TAB_NETWORK -> networkListState
         else -> searchListState
@@ -1379,11 +1380,11 @@ private fun BitChordApp(
     val mixesPull = rememberPullToRefreshState()
     val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
     val currentFeed = when {
+        route == AppRoute.Radio -> MainViewModel.Feed.MIXES
         route != null || detail != null -> null
         selectedTab == TAB_HOME -> MainViewModel.Feed.HOME
         selectedTab == TAB_EXPLORE -> MainViewModel.Feed.EXPLORE
         selectedTab == TAB_LIBRARY -> MainViewModel.Feed.LIBRARY
-        selectedTab == TAB_RADIO -> MainViewModel.Feed.MIXES
         else -> null
     }
     // The lead shelf is listening history, so opening Home after playing
@@ -1491,13 +1492,13 @@ private fun BitChordApp(
     val queueLabel = stringResource(R.string.queue)
     val sharedLinkLabel = stringResource(R.string.shared_link)
     val openedFileLabel = stringResource(R.string.opened_file)
-    val tabs = remember(homeLabel, exploreLabel, radioLabel, libraryLabel, searchLabel) {
+    val networkLabel = stringResource(R.string.network)
+    val tabs = remember(networkLabel, homeLabel, exploreLabel, libraryLabel, searchLabel) {
         listOf(
+            BottomTab(networkLabel, SfIcons.Dns),
             BottomTab(homeLabel, BitChordIcons.Home),
             BottomTab(exploreLabel, BitChordIcons.TabExplore),
-            BottomTab(radioLabel, BitChordIcons.TabRadio),
             BottomTab(libraryLabel, BitChordIcons.TabLibrary),
-            BottomTab("Network", SfIcons.Dns),
             BottomTab(searchLabel, BitChordIcons.TabSearch),
         )
     }
@@ -3127,14 +3128,14 @@ private fun BitChordApp(
     }
 
     // One step back, from anywhere: the page on top of the stack, then a mood
-    // or genre opened inside Explore, then any tab but Home back to Home. Only
-    // Home itself hands back to the system, which is what actually closes or
+    // or genre opened inside Explore, then any other tab back to Network. Only
+    // Network itself hands back to the system, which is what actually closes or
     // minimizes the app. The gesture and the bar's back button both come here,
     // so they can never disagree about what is on top.
     val canGoBack = navigator.entries.isNotEmpty() || detailStack.isNotEmpty() ||
-        selectedMoodGenre != null || selectedTab != TAB_HOME
+        selectedMoodGenre != null || selectedTab != TAB_NETWORK
     val goBack: () -> Unit = {
-        if (!navigator.pop() && !viewModel.closeMoodGenre()) selectedTab = TAB_HOME
+        if (!navigator.pop() && !viewModel.closeMoodGenre()) selectedTab = TAB_NETWORK
     }
 
     Box(
@@ -3329,6 +3330,32 @@ private fun BitChordApp(
                                         onSortChange = AppSettings::setLibrarySort,
                                     )
                                 }
+                            } else if (pageRoute == AppRoute.Radio) {
+                                MixesScreen(
+                                    title = null,
+                                    state = mixesState,
+                                    signedIn = signedIn,
+                                    listState = mixesListState,
+                                    // A mix opens as the playlist it is, as its card
+                                    // does on Home and in the web player.
+                                    onItemClick = { item ->
+                                        item.browseId?.let { browseId ->
+                                            viewModel.openDetail(
+                                                browseId = browseId,
+                                                title = item.title,
+                                                subtitle = item.subtitle,
+                                                thumbnailUrl = item.thumbnailUrl,
+                                            )
+                                        }
+                                    },
+                                    onItemLongPress = onShelfLongPress,
+                                    onRetry = viewModel::loadMixes,
+                                    onSignIn = { webSession = WebSessionMode.SIGN_IN },
+                                    refreshing = MainViewModel.Feed.MIXES in refreshing,
+                                    onRefresh = { viewModel.refresh(MainViewModel.Feed.MIXES) },
+                                    pullState = mixesPull,
+                                    contentPadding = listPadding,
+                                )
                             } else if (pageRoute == AppRoute.Moods) {
                                 MoodGridPage(
                                     gridState = moodsGridState,
@@ -3862,6 +3889,17 @@ private fun BitChordApp(
                                         contentPadding = listPadding,
                                     )
                                 } ?: ExploreScreen(
+                                    beforeCategories = {
+                                        SettingsGroup(topSpacing = 0.dp) {
+                                            SettingsRow(
+                                                icon = BitChordIcons.TabRadio,
+                                                title = radioLabel,
+                                                subtitle = stringResource(R.string.radio_mixes_hint),
+                                                onClick = { navigator.push(AppRoute.Radio) },
+                                            )
+                                        }
+                                        Spacer(Modifier.height(14.dp))
+                                    },
                                     state = exploreState,
                                     listState = exploreListState,
                                     onCategoryClick = viewModel::openMoodGenre,
@@ -4054,34 +4092,10 @@ private fun BitChordApp(
                                         )
                                     },
                                 )
-                                TAB_RADIO -> MixesScreen(
-                                    title = radioLabel,
-                                    state = mixesState,
-                                    signedIn = signedIn,
-                                    listState = mixesListState,
-                                    // A mix opens as the playlist it is, as its card
-                                    // does on Home and in the web player.
-                                    onItemClick = { item ->
-                                        item.browseId?.let { browseId ->
-                                            viewModel.openDetail(
-                                                browseId = browseId,
-                                                title = item.title,
-                                                subtitle = item.subtitle,
-                                                thumbnailUrl = item.thumbnailUrl,
-                                            )
-                                        }
-                                    },
-                                    onItemLongPress = onShelfLongPress,
-                                    onRetry = viewModel::loadMixes,
-                                    onSignIn = { webSession = WebSessionMode.SIGN_IN },
-                                    refreshing = MainViewModel.Feed.MIXES in refreshing,
-                                    onRefresh = { viewModel.refresh(MainViewModel.Feed.MIXES) },
-                                    pullState = mixesPull,
-                                    contentPadding = listPadding,
-                                )
                                 TAB_NETWORK -> NetworkScreen(
                                     contentPadding = listPadding,
-                                    hazeState = hazeState,
+                                    listState = networkListState,
+                                    onConnect = { navigator.push(AppRoute.Connect) },
                                     currentMediaId = player.song?.videoId,
                                     onPlayTracks = { tracks, startIndex, shuffle ->
                                         if (tracks.isNotEmpty()) {
@@ -4234,6 +4248,7 @@ private fun BitChordApp(
                             AppRoute.History -> stringResource(R.string.history)
                             is AppRoute.LibraryShowAll -> route.shelf.title
                             is AppRoute.ArtistShelf -> route.shelf.title
+                            AppRoute.Radio -> radioLabel
                             AppRoute.Moods -> stringResource(R.string.find_your_mood)
                             AppRoute.AccountScrobbling -> stringResource(R.string.account_scrobbling)
                             AppRoute.Sources -> stringResource(R.string.sources)
@@ -4610,7 +4625,7 @@ private fun BitChordApp(
                     val onActiveTabTap: () -> Unit = fun() {
                         // Capture overlay state at tap time, before any navigation handler clears it.
                         if (route != null || detail != null || selectedMoodGenre != null) return
-                        if (selectedTab == TAB_SEARCH || selectedTab == TAB_NETWORK) return
+                        if (selectedTab == TAB_SEARCH) return
                         haptics.play(Haptic.Select)
                         scrollJob?.cancel()
                         scrollJob = scrollScope.launch {
@@ -6887,12 +6902,11 @@ private object PlayerSheetShape : Shape {
         Outline.Rectangle(Rect(0f, -size.height, size.width, size.height))
 }
 
-private const val TAB_HOME = 0
-private const val TAB_EXPLORE = 1
-private const val TAB_RADIO = 2
+private const val TAB_NETWORK = 0
+private const val TAB_HOME = 1
+private const val TAB_EXPLORE = 2
 private const val TAB_LIBRARY = 3
-private const val TAB_NETWORK = 4
-private const val TAB_SEARCH = 5
+private const val TAB_SEARCH = 4
 private const val NAVIDROME_SOURCE_ID = "navidrome"
 
 /**

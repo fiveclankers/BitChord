@@ -49,7 +49,7 @@ import com.music.bitchord.ui.icons.SfIcons
 import kotlinx.coroutines.launch
 
 /**
- * Settings' way in to BitChord Connect, under Listen Together: the PCs this
+ * BitChord Connect status on Network and in Settings: the PCs this
  * phone plays with, and how many of them are here right now.
  */
 @Composable
@@ -71,7 +71,7 @@ internal fun ConnectSettingsRow(onClick: () -> Unit) {
 }
 
 /**
- * Settings → Connect to PC: whether the BitChord desktop app on this network
+ * Settings → Connect to PC: whether Sonora on this network
  * can find this phone, what it calls the phone, and the PCs paired with it.
  *
  * Pairing starts on the PC (Devices → Pair a phone): the phone is the one that
@@ -206,7 +206,7 @@ fun ConnectScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) 
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Scan your desktop's QR code with the camera app to open BitChord automatically, or paste its link below.",
+                    text = "Scan your desktop's QR code with the camera app to open Aria automatically, or paste its link below.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -324,8 +324,8 @@ fun ConnectScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) 
     }
 }
 
-/** The BitChord desktop app: its releases are on this page. */
-private const val PC_APP_URL = "https://github.com/TeamBitChord/BitChord-PC"
+/** Windows releases of the paired Sonora fork. */
+private const val PC_APP_URL = "https://github.com/fiveclankers/sonora/releases/latest"
 
 @Composable
 private fun PairedRow(device: PairedDevice, addons: List<com.music.bitchord.connect.ConnectAddon>, subtitle: String) {

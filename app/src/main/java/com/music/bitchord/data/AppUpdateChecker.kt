@@ -119,6 +119,8 @@ object AppUpdateChecker {
     )
 
     suspend fun check() = withContext(Dispatchers.IO) {
+        // The development package uses a different signer and cannot install production updates.
+        if (BuildConfig.APPLICATION_ID == "com.dev.bitchord") return@withContext
         runCatching {
             val prefix = BuildConfig.UPDATE_APK_PREFIX
             val abis = Build.SUPPORTED_ABIS.toList()
@@ -127,7 +129,7 @@ object AppUpdateChecker {
             val release = candidate.release
             val url = release["html_url"]?.jsonPrimitive?.contentOrNull ?: return@runCatching
             val asset = candidate.asset
-            if (isNewer(candidate.version, BuildConfig.VERSION_NAME)) {
+            if ((isTv || asset != null) && isNewer(candidate.version, BuildConfig.VERSION_NAME)) {
                 _available.value = UpdateInfo(
                     version = candidate.version,
                     releaseUrl = url,

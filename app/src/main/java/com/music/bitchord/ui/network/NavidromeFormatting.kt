@@ -68,12 +68,12 @@ private const val BYTES_PER_GB = BYTES_PER_MB * 1024.0
  * Navidrome track key as `videoId` so playback routing and `currentMediaId`
  * highlighting stay aligned.
  */
-fun NavidromeTrack.toBitChordSong(): Song = Song(
+fun NavidromeTrack.toBitChordSong(duration: String = formatDurationFast(durationSec)): Song = Song(
     videoId = NavidromeIndex.trackKey(id),
     title = title,
     artist = artist,
-    thumbnailUrl = NavidromeIndex.coverArtUrl(coverArtId),
-    durationText = formatNavidromeDuration(durationSec).takeIf { durationSec > 0 },
+    thumbnailUrl = NetworkCoverArtCache.urlFor(coverArtId, 512),
+    durationText = duration.ifEmpty { null },
     artistId = artistId,
     artists = if (artist.isNotBlank()) listOf(ArtistRef(name = artist, browseId = artistId)) else emptyList(),
     albumId = albumId,

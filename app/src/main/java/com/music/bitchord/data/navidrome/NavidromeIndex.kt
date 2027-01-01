@@ -81,7 +81,10 @@ object NavidromeIndex {
         }
     }
 
-    suspend fun syncNow(): Result<Unit> = syncMutex.withLock {
+    suspend fun syncNow(): Result<Unit> = withContext(Dispatchers.Default) { syncLibrary() }
+
+    // UI refreshes and startup use the same worker for building the search index.
+    private suspend fun syncLibrary(): Result<Unit> = syncMutex.withLock {
         if (!NavidromeConfig.isConfigured()) {
             val err = IllegalStateException("Navidrome is not configured")
             _lastError.value = err.message
@@ -95,6 +98,7 @@ object NavidromeIndex {
             clearCache()
         }
 
+        val generation = syncGeneration.get()
         _syncing.value = true
         try {
             val tracksResult = NavidromeClient.fetchAllTracks(url, user, pass)
@@ -110,16 +114,24 @@ object NavidromeIndex {
                 return@withLock Result.failure(err)
             }
 
-            // Do not overwrite state if the user switched/cleared accounts mid-sync.
-            if (serverKeyOf(NavidromeConfig.serverUrl.value, NavidromeConfig.username.value) != serverKey) {
+            val lookup = buildLookup(fetchedTracks)
+            // Recheck after indexing, which can take longer than the network request.
+            if (generation != syncGeneration.get() ||
+                serverKeyOf(NavidromeConfig.serverUrl.value, NavidromeConfig.username.value) != serverKey
+            ) {
                 return@withLock Result.failure(IllegalStateException("Navidrome server changed during sync"))
             }
 
             val syncedAt = System.currentTimeMillis()
             val mergedPlaylists = preserveKnownSongIds(fetchedPlaylists, _playlists.value)
-            syncGeneration.incrementAndGet()
-            applyLibrary(fetchedTracks, mergedPlaylists, syncedAt)
-            loadedServerKey = serverKey
+            synchronized(this) {
+                if (generation != syncGeneration.get()) {
+                    return@withLock Result.failure(IllegalStateException("Library was cleared during sync"))
+                }
+                syncGeneration.incrementAndGet()
+                applyLibrary(fetchedTracks, mergedPlaylists, syncedAt, lookup)
+                loadedServerKey = serverKey
+            }
             _lastError.value = null
             persistCache(fetchedTracks, mergedPlaylists, syncedAt, serverKey)
             Result.success(Unit)
@@ -259,10 +271,11 @@ object NavidromeIndex {
         isrc: String? = null,
     ): NavidromeMatch? = matcherIndex.findMatch(title, artist, durationSec, isrc)
 
+    @Synchronized
     fun clearCache() {
         syncGeneration.incrementAndGet()
         loadedServerKey = null
-        applyLibrary(emptyList(), emptyList(), 0L)
+        applyLibrary(emptyList(), emptyList(), 0L, Lookup(emptyMap(), NavidromeMatcher.Index.EMPTY))
         _lastError.value = null
         val file = cacheFile
         if (file != null) {
@@ -277,17 +290,22 @@ object NavidromeIndex {
 
     fun isNavidromeKey(key: String): Boolean = key.startsWith(KEY_PREFIX)
 
+    private data class Lookup(
+        val byId: Map<String, NavidromeTrack>,
+        val matcher: NavidromeMatcher.Index,
+    )
+
+    private fun buildLookup(tracks: List<NavidromeTrack>): Lookup =
+        Lookup(tracks.associateBy { it.id }, NavidromeMatcher.Index(tracks))
+
     private fun applyLibrary(
         tracks: List<NavidromeTrack>,
         playlists: List<NavidromePlaylist>,
         syncedMs: Long,
+        lookup: Lookup,
     ) {
-        val map = LinkedHashMap<String, NavidromeTrack>(tracks.size)
-        for (track in tracks) {
-            map[track.id] = track
-        }
-        trackMap = map
-        matcherIndex = NavidromeMatcher.Index(tracks)
+        trackMap = lookup.byId
+        matcherIndex = lookup.matcher
         _tracks.value = tracks
         _playlists.value = playlists
         _lastSyncedMs.value = syncedMs
@@ -327,8 +345,12 @@ object NavidromeIndex {
         if (currentUrl.isBlank() || currentUser.isBlank()) return
         val currentKey = serverKeyOf(currentUrl, currentUser)
         if (persisted.serverKey.isNotEmpty() && persisted.serverKey != currentKey) return
-        applyLibrary(persisted.tracks, persisted.playlists, persisted.lastSyncedMs)
-        loadedServerKey = persisted.serverKey.ifEmpty { currentKey }
+        val lookup = buildLookup(persisted.tracks)
+        synchronized(this) {
+            if (syncGeneration.get() != generationBefore) return
+            applyLibrary(persisted.tracks, persisted.playlists, persisted.lastSyncedMs, lookup)
+            loadedServerKey = persisted.serverKey.ifEmpty { currentKey }
+        }
         TrackLog.d(TAG, "loaded cached index (${persisted.tracks.size} tracks, ${persisted.playlists.size} playlists)")
     }
 

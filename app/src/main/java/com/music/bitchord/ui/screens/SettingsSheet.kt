@@ -169,6 +169,8 @@ import com.music.bitchord.playback.audio.bitperfect.BitPerfectOutput
 import com.music.bitchord.data.settings.AutomixPerformanceMode
 import com.music.bitchord.playback.smart.AutomixModels
 import com.music.bitchord.R
+import com.music.bitchord.ui.network.NavidromeSettingsSheet
+import com.music.bitchord.ui.network.NetworkServerRow
 import com.music.bitchord.data.sources.DeviceCodecs
 import com.music.bitchord.data.settings.AudioQuality
 import com.music.bitchord.data.settings.DownloadQuality
@@ -496,6 +498,36 @@ fun SettingsScreen(
                 modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 4.dp),
             )
 
+            var showServer by remember { mutableStateOf(false) }
+            if (showServer) NavidromeSettingsSheet(onDismiss = { showServer = false })
+            SearchableSettingsGroup(search, header = stringResource(R.string.network)) {
+                val serverTitle = stringResource(R.string.network_server)
+                row(serverTitle, "music server", "subsonic", "sync", "library", "streaming", "opus", "flac") {
+                    NetworkServerRow(onClick = { showServer = true })
+                }
+                val connectTitle = stringResource(R.string.connect_to_pc)
+                row(connectTitle, "sonora", "pair", "sync", "desktop", "computer", "laptop", "devices", "connect", "transfer") {
+                    ConnectSettingsRow(onClick = onConnect)
+                }
+                val proxyTitle = stringResource(R.string.proxy)
+                row(proxyTitle, "proxy", "http", "https", "socks5", "network", "connection") {
+                    SettingsRow(
+                        icon = SfIcons.Dns,
+                        title = proxyTitle,
+                        subtitle = when {
+                            !proxyEnabled -> stringResource(R.string.proxy_off)
+                            proxyHost.isBlank() || proxyPort == 0 -> stringResource(R.string.proxy_not_configured)
+                            else -> {
+                                val host = if (proxyHost.contains(':')) "[$proxyHost]" else proxyHost
+                                "${proxyProtocol.name} · $host:$proxyPort"
+                            }
+                        },
+                        value = stringResource(if (proxyEnabled) R.string.proxy_on else R.string.off),
+                        onClick = onEditProxy,
+                    )
+                }
+            }
+
             SearchableSettingsGroup(search) {
                 val accountTitle = stringResource(R.string.account_integrations)
                 // What the row opens is the scrobbling screen, so the services it
@@ -535,12 +567,6 @@ fun SettingsScreen(
                         badge = party.members.size.takeIf { party.inParty && it > 1 }?.toString(),
                         onClick = onListenTogether,
                     )
-                }
-                // The other way to play with another device: your own PC, on
-                // the same network, as Spotify Connect does it.
-                val connectTitle = stringResource(R.string.connect_to_pc)
-                row(connectTitle, "pc", "desktop", "computer", "laptop", "devices", "connect", "transfer") {
-                    ConnectSettingsRow(onClick = onConnect)
                 }
             }
 
@@ -2019,26 +2045,6 @@ fun SettingsScreen(
             }
         }
 
-        if (shows(SettingsCategory.NETWORK)) SearchableSettingsGroup(search, header = stringResource(R.string.network)) {
-            val proxyTitle = stringResource(R.string.proxy)
-            row(proxyTitle, "proxy", "http", "https", "socks5", "network", "connection") {
-                SettingsRow(
-                    icon = SfIcons.Dns,
-                    title = proxyTitle,
-                    subtitle = when {
-                        !proxyEnabled -> stringResource(R.string.proxy_off)
-                        proxyHost.isBlank() || proxyPort == 0 -> stringResource(R.string.proxy_not_configured)
-                        else -> {
-                            val host = if (proxyHost.contains(':')) "[$proxyHost]" else proxyHost
-                            "${proxyProtocol.name} · $host:$proxyPort"
-                        }
-                    },
-                    value = stringResource(if (proxyEnabled) R.string.proxy_on else R.string.off),
-                    onClick = onEditProxy,
-                )
-            }
-        }
-
         if (shows(SettingsCategory.YOUR_DATA)) SearchableSettingsGroup(search, header = stringResource(R.string.your_data)) {
             val replayTitle = stringResource(R.string.replay)
             row(replayTitle, "stats", "history", "wrapped") {
@@ -2382,19 +2388,19 @@ fun SettingsScreen(
         if (section == null && searchQuery.isBlank()) {
         Text(
             text = buildAnnotatedString {
-                append("bitchord $version  ")
+                append("Aria $version  ")
                 val linkStyles = TextLinkStyles(
                     style = SpanStyle(
                         color = MaterialTheme.colorScheme.primary,
                         textDecoration = TextDecoration.Underline,
                     ),
                 )
-                withLink(LinkAnnotation.Url("https://github.com/TeamBitChord/BitChord", linkStyles)) {
+                withLink(LinkAnnotation.Url("https://github.com/fiveclankers/BitChord", linkStyles)) {
                     append("GitHub")
                 }
                 append("  ")
                 withLink(LinkAnnotation.Url("https://github.com/kushagrasinghx", linkStyles)) {
-                    append("Developer")
+                    append("Original developer")
                 }
                 append("  ")
                 withLink(LinkAnnotation.Url("https://discord.gg/pDdKfrdHY6", linkStyles)) {
@@ -3419,7 +3425,6 @@ enum class SettingsCategory(@param:StringRes val title: Int) {
     PERFORMANCE(R.string.performance),
     LOCAL_MUSIC(R.string.local_music),
     STORAGE(R.string.storage),
-    NETWORK(R.string.network),
     YOUR_DATA(R.string.your_data),
     MISCELLANEOUS(R.string.miscellaneous),
     LANGUAGE(R.string.language),
@@ -3435,7 +3440,6 @@ enum class SettingsCategory(@param:StringRes val title: Int) {
             PERFORMANCE -> SfIcons.Performance
             LOCAL_MUSIC -> SfIcons.LibraryMusic
             STORAGE -> SfIcons.Storage
-            NETWORK -> SfIcons.Dns
             YOUR_DATA -> SfIcons.YourData
             MISCELLANEOUS -> SfIcons.Miscellaneous
             LANGUAGE -> SfIcons.Language

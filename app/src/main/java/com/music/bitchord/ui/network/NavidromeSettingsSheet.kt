@@ -65,7 +65,6 @@ import com.music.bitchord.ui.components.PillSegmentedControl
 import com.music.bitchord.ui.components.PillTextField
 import com.music.bitchord.ui.components.continuous
 import com.music.bitchord.ui.icons.SfIcons
-import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -96,7 +95,6 @@ private val POLICY_LABELS = listOf("Smart Opus", "Raw FLAC", "Always Opus")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NavidromeSettingsSheet(
-    @Suppress("UNUSED_PARAMETER") hazeState: HazeState,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()

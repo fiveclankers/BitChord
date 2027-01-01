@@ -6,11 +6,11 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,17 +18,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.QueueMusic
-import androidx.compose.material.icons.rounded.Album
-import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Laptop
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -41,45 +39,42 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil3.compose.AsyncImage
-import com.music.bitchord.data.model.CARD_ART_PX
-import com.music.bitchord.data.model.ROW_ART_PX
+import com.music.bitchord.R
+import com.music.bitchord.connect.LanConnect
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.navidrome.NavidromeConfig
 import com.music.bitchord.data.navidrome.NavidromeIndex
-import com.music.bitchord.data.navidrome.NavidromePlaylist
 import com.music.bitchord.data.navidrome.NavidromeProbe
 import com.music.bitchord.data.navidrome.NavidromeTrack
 import com.music.bitchord.data.navidrome.ProbeState
-import com.music.bitchord.ui.components.CoverPlaceholder
-import com.music.bitchord.ui.components.LIBRARY_GRID_SPACING
+import com.music.bitchord.data.settings.LibraryViewType
 import com.music.bitchord.ui.components.MessageState
 import com.music.bitchord.ui.components.PAGE_GUTTER
 import com.music.bitchord.ui.components.PillSegmentedControl
-import com.music.bitchord.ui.components.ROW_DIVIDER_INSET
 import com.music.bitchord.ui.components.SearchField
-import com.music.bitchord.ui.components.continuous
-import com.music.bitchord.ui.components.thumbnailBorder
-import com.music.bitchord.ui.icons.BitChordIcons
 import com.music.bitchord.ui.icons.SfIcons
-import dev.chrisbanes.haze.HazeState
+import com.music.bitchord.ui.screens.ConnectSettingsRow
+import com.music.bitchord.ui.screens.RowDivider
+import com.music.bitchord.ui.screens.SettingsGroup
+import com.music.bitchord.ui.screens.SettingsRow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-private enum class NetworkTab(val label: String) {
-    PLAYLISTS("Playlists"),
-    SONGS("Songs"),
-    ALBUMS("Albums"),
-    ARTISTS("Artists"),
-}
+private const val SEARCH_DEBOUNCE_MS = 120L
+private const val SYNC_INDEX_THRESHOLD = 300
 
 private sealed interface NetworkDetail {
     data class Playlist(val id: String) : NetworkDetail
@@ -94,14 +89,19 @@ private sealed interface NetworkDetail {
 @Composable
 fun NetworkScreen(
     contentPadding: PaddingValues,
-    hazeState: HazeState,
+    listState: LazyListState,
+    onConnect: () -> Unit,
     currentMediaId: String?,
     onPlayTracks: (tracks: List<Song>, startIndex: Int, shuffle: Boolean) -> Unit,
     onPlayNext: (Song) -> Unit,
     onAddToQueue: (Song) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    remember(context) { NetworkLayoutStore.ensureInitialized(context) }
+    val layoutState by NetworkLayoutStore.state.collectAsStateWithLifecycle()
 
     val serverUrl by NavidromeConfig.serverUrl.collectAsStateWithLifecycle()
     val username by NavidromeConfig.username.collectAsStateWithLifecycle()
@@ -111,65 +111,145 @@ fun NetworkScreen(
     val playlists by NavidromeIndex.playlists.collectAsStateWithLifecycle()
     val syncing by NavidromeIndex.syncing.collectAsStateWithLifecycle()
     val lastError by NavidromeIndex.lastError.collectAsStateWithLifecycle()
+    val lanPeers by LanConnect.peers.collectAsStateWithLifecycle()
 
     val configured = remember(serverUrl, username, enabled, probe) { NavidromeConfig.isConfigured() }
+    val hasLibraryOrConfig = configured || tracks.isNotEmpty() || playlists.isNotEmpty()
+    val credentialRevision by NavidromeConfig.credentialRevision.collectAsStateWithLifecycle()
 
-    var selectedTab by rememberSaveable { mutableStateOf(NetworkTab.PLAYLISTS) }
+    val selectedTab = layoutState.lastTab
+    val activeViewType = layoutState.viewTypeFor(selectedTab)
+    val cardSize = layoutState.cardSize
+    val showQualityBadges = layoutState.showQualityBadges
+
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var activeDetail by remember { mutableStateOf<NetworkDetail?>(null) }
 
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var showLayoutSheet by remember { mutableStateOf(false) }
     var createPlaylistSeedIds by remember { mutableStateOf<List<String>?>(null) }
     var playlistPickerTrack by remember { mutableStateOf<NavidromeTrack?>(null) }
 
-    val albums = remember(tracks) { groupTracksByAlbum(tracks) }
-    val artists = remember(tracks) { groupTracksByArtist(tracks) }
+    // Seed small libraries synchronously so frame 0 has no loading flash;
+    // build large libraries off the main thread to keep scrolling and tab switches fluid.
+    var snapshot by remember(serverUrl, username) {
+        mutableStateOf(
+            if (tracks.size <= SYNC_INDEX_THRESHOLD && playlists.size <= 100) {
+                buildNetworkLibrarySnapshot(tracks, playlists)
+            } else {
+                NetworkLibrarySnapshot.Empty
+            },
+        )
+    }
 
-    val filteredPlaylists = remember(playlists, searchQuery) {
-        if (searchQuery.isBlank()) {
-            playlists
-        } else {
-            val q = searchQuery.trim()
-            playlists.filter { it.name.contains(q, ignoreCase = true) }
+    LaunchedEffect(serverUrl, username, tracks, playlists) {
+        if (snapshot.isReady &&
+            snapshot.sourceTracksRef === tracks &&
+            snapshot.sourcePlaylistsRef === playlists
+        ) {
+            return@LaunchedEffect
+        }
+        snapshot = withContext(Dispatchers.Default) {
+            buildNetworkLibrarySnapshot(tracks, playlists)
         }
     }
-    val filteredTracks = remember(tracks, searchQuery) {
-        if (searchQuery.isBlank()) {
-            tracks
-        } else {
-            val q = searchQuery.trim()
-            tracks.filter {
-                it.title.contains(q, ignoreCase = true) ||
-                    it.artist.contains(q, ignoreCase = true) ||
-                    it.album.contains(q, ignoreCase = true)
+
+    var filteredTracks by remember { mutableStateOf<List<IndexedNetworkTrack>>(emptyList()) }
+    var filteredAlbums by remember { mutableStateOf<List<IndexedNetworkAlbum>>(emptyList()) }
+    var filteredArtists by remember { mutableStateOf<List<IndexedNetworkArtist>>(emptyList()) }
+    var filteredPlaylists by remember { mutableStateOf<List<IndexedNetworkPlaylist>>(emptyList()) }
+    var filteredTab by remember { mutableStateOf(selectedTab) }
+    var filteredQuery by remember { mutableStateOf("") }
+
+    LaunchedEffect(snapshot, selectedTab, searchQuery) {
+        val trimmed = searchQuery.trim()
+        if (trimmed.isEmpty()) {
+            filteredTab = selectedTab
+            filteredQuery = ""
+            return@LaunchedEffect
+        }
+        // Debounce only when the user is actively typing on the same tab;
+        // switching tabs with an existing query filters immediately.
+        if (filteredTab == selectedTab && filteredQuery != trimmed) {
+            delay(SEARCH_DEBOUNCE_MS)
+        }
+        when (selectedTab) {
+            NetworkTab.SONGS -> {
+                filteredTracks = withContext(Dispatchers.Default) {
+                    filterIndexedTracks(snapshot.tracks, trimmed)
+                }
+            }
+
+            NetworkTab.ALBUMS -> {
+                filteredAlbums = withContext(Dispatchers.Default) {
+                    filterIndexedAlbums(snapshot.albums, trimmed)
+                }
+            }
+
+            NetworkTab.ARTISTS -> {
+                filteredArtists = withContext(Dispatchers.Default) {
+                    filterIndexedArtists(snapshot.artists, trimmed)
+                }
+            }
+
+            NetworkTab.PLAYLISTS -> {
+                filteredPlaylists = withContext(Dispatchers.Default) {
+                    filterIndexedPlaylists(snapshot.playlists, trimmed)
+                }
+            }
+        }
+        filteredTab = selectedTab
+        filteredQuery = trimmed
+    }
+
+    val isSearchActive = searchQuery.isNotBlank()
+    val searchPendingForTab = isSearchActive &&
+        (filteredTab != selectedTab || filteredQuery != searchQuery.trim())
+
+    val displayTracks = if (!isSearchActive) snapshot.tracks else filteredTracks
+    val displayAlbums = if (!isSearchActive) snapshot.albums else filteredAlbums
+    val displayArtists = if (!isSearchActive) snapshot.artists else filteredArtists
+    val displayPlaylists = if (!isSearchActive) snapshot.playlists else filteredPlaylists
+
+    // A later selection always wins, including when it is already cached.
+    var cachedQueue by remember(credentialRevision) {
+        mutableStateOf<Pair<List<IndexedNetworkTrack>, List<Song>>?>(null)
+    }
+    var playConversionJob by remember { mutableStateOf<Job?>(null) }
+    val launchPlayTracks: (List<IndexedNetworkTrack>, Int, Boolean) -> Unit = { items, index, shuffle ->
+        playConversionJob?.cancel()
+        val cached = cachedQueue
+        val revision = credentialRevision
+        if (cached != null && cached.first === items) {
+            onPlayTracks(cached.second, index, shuffle)
+        } else if (index in items.indices) {
+            playConversionJob = scope.launch {
+                val songs = withContext(Dispatchers.Default) { items.map { it.toSong() } }
+                if (revision == NavidromeConfig.credentialRevision.value) {
+                    cachedQueue = items to songs
+                    onPlayTracks(songs, index, shuffle)
+                }
             }
         }
     }
-    val filteredTrackSongs = remember(filteredTracks) {
-        filteredTracks.map { it.toBitChordSong() }
-    }
-    val filteredAlbums = remember(albums, searchQuery) {
-        if (searchQuery.isBlank()) {
-            albums
-        } else {
-            val q = searchQuery.trim()
-            albums.filter {
-                it.title.contains(q, ignoreCase = true) ||
-                    it.artist.contains(q, ignoreCase = true)
-            }
+
+    // Reset scroll position when actively changing tabs or applying a new search filter,
+    // skipping initial composition so returning to Network keeps scroll position intact.
+    var initializedScrollObserver by remember { mutableStateOf(false) }
+    LaunchedEffect(selectedTab, filteredQuery) {
+        if (!initializedScrollObserver) {
+            initializedScrollObserver = true
+        } else if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+            listState.scrollToItem(0)
         }
     }
-    val filteredArtists = remember(artists, searchQuery) {
-        if (searchQuery.isBlank()) {
-            artists
-        } else {
-            val q = searchQuery.trim()
-            artists.filter { it.name.contains(q, ignoreCase = true) }
-        }
+
+    val currentTrackId = remember(currentMediaId) {
+        currentMediaId?.let(NavidromeIndex::songIdFromKey)
     }
 
     val triggerSync: () -> Unit = {
-        if (configured && !syncing) {
+        if (configured && enabled && !syncing) {
             scope.launch {
                 NavidromeProbe.checkNow(force = true)
                 NavidromeIndex.syncNow()
@@ -178,16 +258,14 @@ fun NetworkScreen(
     }
 
     val detail = activeDetail
-    val resolvedPlaylist = (detail as? NetworkDetail.Playlist)?.let { target ->
-        playlists.firstOrNull { it.id == target.id }
-    }
-    val resolvedAlbum = (detail as? NetworkDetail.Album)?.let { target ->
-        albums.firstOrNull { it.key == target.key }
-    }
-    val resolvedArtist = (detail as? NetworkDetail.Artist)?.let { target ->
-        artists.firstOrNull { it.key == target.key }
-    }
+    val resolvedPlaylist = (detail as? NetworkDetail.Playlist)?.let { snapshot.playlistsById[it.id] }
+    val resolvedAlbum = (detail as? NetworkDetail.Album)?.let { snapshot.albumsByKey[it.key] }
+    val resolvedArtist = (detail as? NetworkDetail.Artist)?.let { snapshot.artistsByKey[it.key] }
+    val snapshotMatchesCurrentSource = snapshot.isReady &&
+        snapshot.sourceTracksRef === tracks &&
+        snapshot.sourcePlaylistsRef === playlists
     val detailMissing = detail != null &&
+        snapshotMatchesCurrentSource &&
         resolvedPlaylist == null &&
         resolvedAlbum == null &&
         resolvedArtist == null
@@ -244,303 +322,484 @@ fun NetworkScreen(
         }
 
         else -> {
-            val (dotColor, statusLabel) = statusPillLabel(configured, enabled, probe)
-            LazyColumn(
-                modifier = modifier.fillMaxSize(),
-                contentPadding = contentPadding,
-            ) {
-                item(key = "network-header") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = PAGE_GUTTER, end = PAGE_GUTTER, top = 8.dp, bottom = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
+            val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+            val artBorderColor = remember(isDark) {
+                if (isDark) Color.White.copy(alpha = 0.15f) else Color.Black.copy(alpha = 0.15f)
+            }
+            val onlineColor = statusOnlineColor()
+            val offlineColor = statusOfflineColor()
+            val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant
+            val serverDotColor = when {
+                !configured || !enabled -> mutedColor
+                probe.state == ProbeState.ONLINE -> onlineColor
+                probe.state == ProbeState.OFFLINE -> offlineColor
+                else -> mutedColor
+            }
+            val tabLabels = NetworkTab.entries.map { stringResource(it.labelRes()) }
+            val indexingInitialLibrary = !snapshot.isReady && (tracks.isNotEmpty() || playlists.isNotEmpty())
+
+            val countLabel = networkCountLabel(
+                tab = selectedTab,
+                visibleCount = when (selectedTab) {
+                    NetworkTab.SONGS -> displayTracks.size
+                    NetworkTab.ALBUMS -> displayAlbums.size
+                    NetworkTab.ARTISTS -> displayArtists.size
+                    NetworkTab.PLAYLISTS -> displayPlaylists.size
+                },
+                totalCount = when (selectedTab) {
+                    NetworkTab.SONGS -> snapshot.tracks.size
+                    NetworkTab.ALBUMS -> snapshot.albums.size
+                    NetworkTab.ARTISTS -> snapshot.artists.size
+                    NetworkTab.PLAYLISTS -> snapshot.playlists.size
+                },
+                isFiltered = isSearchActive && !searchPendingForTab,
+            )
+
+            BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+                val gridColumns = cardSize.gridColumns(maxWidth)
+                val isGrid = activeViewType == LibraryViewType.GRID
+
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = contentPadding,
+                ) {
+                    item(key = "network-header", contentType = "header") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = PAGE_GUTTER, end = PAGE_GUTTER, top = 8.dp, bottom = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             Text(
-                                text = "Network",
+                                text = stringResource(R.string.network),
                                 style = MaterialTheme.typography.displayLarge,
                                 color = MaterialTheme.colorScheme.onBackground,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
                             )
-                            Spacer(Modifier.height(6.dp))
-                            NetworkStatusPill(
-                                dotColor = dotColor,
-                                label = statusLabel,
-                                onClick = { showSettingsSheet = true },
+                            if (hasLibraryOrConfig) {
+                                if (configured && enabled) {
+                                    NetworkHeaderCircleButton(
+                                        icon = SfIcons.Cached,
+                                        contentDescription = stringResource(R.string.drive_sync_now),
+                                        enabled = !syncing,
+                                        loading = syncing,
+                                        onClick = triggerSync,
+                                    )
+                                }
+                                NetworkHeaderCircleButton(
+                                    icon = Icons.Rounded.Laptop,
+                                    contentDescription = stringResource(R.string.connect_to_pc),
+                                    statusDotColor = onlineColor.takeIf { lanPeers.isNotEmpty() },
+                                    onClick = onConnect,
+                                )
+                                NetworkHeaderCircleButton(
+                                    icon = SfIcons.Settings,
+                                    contentDescription = stringResource(R.string.network_layout_server_settings),
+                                    statusDotColor = serverDotColor,
+                                    onClick = { showSettingsSheet = true },
+                                )
+                            }
+                        }
+                    }
+
+                    if (!hasLibraryOrConfig) {
+                        item(key = "network-setup-card", contentType = "setup") {
+                            SettingsGroup(topSpacing = 4.dp) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.network_setup),
+                                        style = MaterialTheme.typography.titleLarge,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.network_intro),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Button(
+                                        onClick = { showSettingsSheet = true },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(stringResource(R.string.network_add_server))
+                                    }
+                                }
+                                RowDivider()
+                                ConnectSettingsRow(onClick = onConnect)
+                            }
+                        }
+                    } else {
+                        if (configured && enabled && (probe.state == ProbeState.OFFLINE || !lastError.isNullOrBlank())) {
+                            item(key = "network-status-banner", contentType = "banner") {
+                                NetworkStatusBanner(
+                                    accentColor = offlineColor,
+                                    message = lastError?.takeIf { it.isNotBlank() }
+                                        ?: stringResource(R.string.network_layout_server_offline),
+                                    actionLabel = stringResource(R.string.retry),
+                                    actionEnabled = !syncing,
+                                    onAction = triggerSync,
+                                )
+                            }
+                        } else if (configured && !enabled) {
+                            item(key = "network-paused-banner", contentType = "banner") {
+                                NetworkStatusBanner(
+                                    accentColor = mutedColor,
+                                    message = stringResource(R.string.network_layout_server_paused),
+                                    actionLabel = stringResource(R.string.settings),
+                                    actionEnabled = true,
+                                    onAction = { showSettingsSheet = true },
+                                )
+                            }
+                        }
+
+                        item(key = "network-search", contentType = "search") {
+                            SearchField(
+                                query = searchQuery,
+                                onQueryChange = { searchQuery = it },
+                                onSubmit = {},
+                                placeholder = stringResource(R.string.search_this_list),
+                                modifier = Modifier.padding(horizontal = PAGE_GUTTER),
+                            )
+                            Spacer(Modifier.height(10.dp))
+                        }
+
+                        item(key = "network-segments", contentType = "segments") {
+                            PillSegmentedControl(
+                                options = tabLabels,
+                                selectedIndex = NetworkTab.entries.indexOf(selectedTab).coerceAtLeast(0),
+                                onSelect = { NetworkLayoutStore.setLastTab(NetworkTab.entries[it]) },
+                                modifier = Modifier
+                                    .padding(horizontal = PAGE_GUTTER)
+                                    .padding(bottom = 10.dp),
                             )
                         }
-                        Spacer(Modifier.width(12.dp))
-                        HeaderCircleButton(
-                            icon = SfIcons.Cached,
-                            contentDescription = "Sync Navidrome",
-                            enabled = configured && !syncing,
-                            loading = syncing,
-                            onClick = triggerSync,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        HeaderCircleButton(
-                            icon = SfIcons.Settings,
-                            contentDescription = "Navidrome Settings",
-                            enabled = true,
-                            loading = false,
-                            onClick = { showSettingsSheet = true },
-                        )
-                    }
-                }
 
-                if (!configured && tracks.isEmpty() && playlists.isEmpty()) {
-                    item(key = "network-unconfigured") {
-                        UnconfiguredCard(
-                            onConnectClick = { showSettingsSheet = true },
-                            modifier = Modifier.padding(horizontal = PAGE_GUTTER, vertical = 20.dp),
-                        )
-                    }
-                } else {
-                    if (configured && (probe.state == ProbeState.OFFLINE || !lastError.isNullOrBlank())) {
-                        item(key = "network-status-banner") {
-                            val amber = statusOfflineColor()
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = PAGE_GUTTER)
-                                    .padding(bottom = 12.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(amber.copy(alpha = 0.12f))
-                                    .border(0.5.dp, amber.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
+                        item(key = "network-utility-bar", contentType = "utility") {
+                            NetworkUtilityBar(
+                                countLabel = countLabel,
+                                viewType = activeViewType,
+                                showPlayActions = selectedTab == NetworkTab.SONGS && displayTracks.isNotEmpty(),
+                                playEnabled = displayTracks.isNotEmpty() && !searchPendingForTab,
+                                onPlayAll = { launchPlayTracks(displayTracks, 0, false) },
+                                onShuffleAll = { launchPlayTracks(displayTracks, 0, true) },
+                                onToggleViewType = { NetworkLayoutStore.toggleViewType(selectedTab) },
+                                onOpenLayoutOptions = { showLayoutSheet = true },
+                            )
+                        }
+
+                        if (indexingInitialLibrary) {
+                            item(key = "network-indexing", contentType = "loading") {
                                 Box(
                                     modifier = Modifier
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(amber),
-                                )
-                                Spacer(Modifier.width(9.dp))
-                                Text(
-                                    text = lastError?.takeIf { it.isNotBlank() }
-                                        ?: "Server unreachable. Showing cached library.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = amber,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = "Retry",
-                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.W700),
-                                    color = amber,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable(enabled = !syncing, onClick = triggerSync)
-                                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                                )
-                            }
-                        }
-                    }
-
-                    item(key = "network-search") {
-                        SearchField(
-                            query = searchQuery,
-                            onQueryChange = { searchQuery = it },
-                            onSubmit = {},
-                            placeholder = "Search songs, albums, artists, playlists",
-                            modifier = Modifier.padding(horizontal = PAGE_GUTTER),
-                        )
-                        Spacer(Modifier.height(12.dp))
-                    }
-
-                    item(key = "network-segments") {
-                        PillSegmentedControl(
-                            options = NetworkTab.entries.map { it.label },
-                            selectedIndex = NetworkTab.entries.indexOf(selectedTab),
-                            onSelect = { selectedTab = NetworkTab.entries[it] },
-                            modifier = Modifier
-                                .padding(horizontal = PAGE_GUTTER)
-                                .padding(bottom = 14.dp),
-                        )
-                    }
-
-                    when (selectedTab) {
-                        NetworkTab.PLAYLISTS -> {
-                            if (searchQuery.isBlank()) {
-                                item(key = "network-new-playlist") {
-                                    NewNavidromePlaylistRow(
-                                        onClick = { createPlaylistSeedIds = emptyList() },
-                                    )
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(start = ROW_DIVIDER_INSET),
-                                        thickness = 0.5.dp,
-                                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                                        .fillMaxWidth()
+                                        .padding(vertical = 48.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(26.dp),
+                                        strokeWidth = 2.5.dp,
                                     )
                                 }
                             }
-                            if (filteredPlaylists.isEmpty()) {
-                                item(key = "network-playlists-empty") {
-                                    MessageState(
-                                        message = if (searchQuery.isNotBlank()) {
-                                            "No playlists match \"$searchQuery\""
-                                        } else if (syncing) {
-                                            "Syncing playlists from Navidrome…"
-                                        } else {
-                                            "No playlists cached yet."
-                                        },
-                                    )
-                                }
-                            } else {
-                                itemsIndexed(
-                                    items = filteredPlaylists,
-                                    key = { _, pl -> "pl-${pl.id}" },
-                                ) { index, playlist ->
-                                    NavidromePlaylistRow(
-                                        playlist = playlist,
-                                        onClick = { activeDetail = NetworkDetail.Playlist(playlist.id) },
-                                    )
-                                    if (index < filteredPlaylists.lastIndex) {
-                                        HorizontalDivider(
-                                            modifier = Modifier.padding(start = ROW_DIVIDER_INSET),
-                                            thickness = 0.5.dp,
-                                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        NetworkTab.SONGS -> {
-                            if (filteredTracks.isEmpty()) {
-                                item(key = "network-songs-empty") {
-                                    MessageState(
-                                        message = if (searchQuery.isNotBlank()) {
-                                            "No songs match \"$searchQuery\""
-                                        } else if (syncing) {
-                                            "Syncing songs from Navidrome…"
-                                        } else {
-                                            "No songs cached yet."
-                                        },
-                                    )
-                                }
-                            } else {
-                                item(key = "network-songs-actions") {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = PAGE_GUTTER)
-                                            .padding(bottom = 10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
-                                        PlayShuffleActions(
-                                            enabled = filteredTrackSongs.isNotEmpty(),
-                                            playLabel = "Play All",
-                                            shuffleLabel = "Shuffle All",
-                                            onPlay = { onPlayTracks(filteredTrackSongs, 0, false) },
-                                            onShuffle = { onPlayTracks(filteredTrackSongs, 0, true) },
-                                        )
-                                        Text(
-                                            text = formatSongCount(filteredTracks.size),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                }
-                                itemsIndexed(
-                                    items = filteredTracks,
-                                    key = { index, track -> "trk-${track.id}-$index" },
-                                ) { index, track ->
-                                    val isCurrent = currentMediaId != null &&
-                                        currentMediaId == NavidromeIndex.trackKey(track.id)
-                                    val song = filteredTrackSongs[index]
-                                    NavidromeTrackRow(
-                                        track = track,
-                                        isCurrent = isCurrent,
-                                        onClick = { onPlayTracks(filteredTrackSongs, index, false) },
-                                        onPlayNext = { onPlayNext(song) },
-                                        onAddToQueue = { onAddToQueue(song) },
-                                        onAddToPlaylist = { playlistPickerTrack = track },
-                                    )
-                                    if (index < filteredTracks.lastIndex) {
-                                        HorizontalDivider(
-                                            modifier = Modifier.padding(start = ROW_DIVIDER_INSET),
-                                            thickness = 0.5.dp,
-                                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        NetworkTab.ALBUMS -> {
-                            if (filteredAlbums.isEmpty()) {
-                                item(key = "network-albums-empty") {
-                                    MessageState(
-                                        message = if (searchQuery.isNotBlank()) {
-                                            "No albums match \"$searchQuery\""
-                                        } else if (syncing) {
-                                            "Syncing albums from Navidrome…"
-                                        } else {
-                                            "No albums cached yet."
-                                        },
-                                    )
-                                }
-                            } else {
-                                val rows = filteredAlbums.chunked(2)
-                                items(
-                                    items = rows,
-                                    key = { row -> "alb-row-${row.first().key}" },
-                                ) { row ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = PAGE_GUTTER)
-                                            .padding(bottom = 16.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(LIBRARY_GRID_SPACING),
-                                    ) {
-                                        row.forEach { album ->
-                                            Box(Modifier.weight(1f)) {
-                                                NavidromeAlbumCard(
-                                                    album = album,
-                                                    onClick = { activeDetail = NetworkDetail.Album(album.key) },
-                                                )
+                        } else {
+                            when (selectedTab) {
+                                NetworkTab.SONGS -> {
+                                    if (displayTracks.isEmpty() && !searchPendingForTab) {
+                                        item(key = "network-songs-empty", contentType = "empty") {
+                                            MessageState(
+                                                message = when {
+                                                    isSearchActive -> stringResource(
+                                                        R.string.network_layout_no_songs_match,
+                                                        searchQuery.trim(),
+                                                    )
+                                                    syncing -> stringResource(R.string.network_layout_syncing_songs)
+                                                    else -> stringResource(R.string.network_layout_empty_songs)
+                                                },
+                                            )
+                                        }
+                                    } else if (isGrid) {
+                                        networkGridRows(
+                                            items = displayTracks,
+                                            columns = gridColumns,
+                                            cardSize = cardSize,
+                                            keyPrefix = "trk-grid",
+                                            contentType = "trk-grid-c$gridColumns",
+                                            keyOf = { it.stableKey },
+                                        ) { index, item ->
+                                            val isCurrent = currentTrackId != null &&
+                                                currentTrackId == item.track.id
+                                            NetworkTrackGridCard(
+                                                item = item,
+                                                isCurrent = isCurrent,
+                                                cardSize = cardSize,
+                                                showQualityBadges = showQualityBadges,
+                                                credentialRevision = credentialRevision,
+                                                borderColor = artBorderColor,
+                                                onClick = { launchPlayTracks(displayTracks, index, false) },
+                                                onPlayNext = { onPlayNext(item.toSong()) },
+                                                onAddToQueue = { onAddToQueue(item.toSong()) },
+                                                onAddToPlaylist = { playlistPickerTrack = item.track },
+                                            )
+                                        }
+                                    } else {
+                                        itemsIndexed(
+                                            items = displayTracks,
+                                            key = { _, item -> item.stableKey },
+                                            contentType = { _, _ -> "trk-list" },
+                                        ) { index, item ->
+                                            val isCurrent = currentTrackId != null &&
+                                                currentTrackId == item.track.id
+                                            NetworkTrackListRow(
+                                                item = item,
+                                                isCurrent = isCurrent,
+                                                cardSize = cardSize,
+                                                showQualityBadges = showQualityBadges,
+                                                credentialRevision = credentialRevision,
+                                                borderColor = artBorderColor,
+                                                onClick = { launchPlayTracks(displayTracks, index, false) },
+                                                onPlayNext = { onPlayNext(item.toSong()) },
+                                                onAddToQueue = { onAddToQueue(item.toSong()) },
+                                                onAddToPlaylist = { playlistPickerTrack = item.track },
+                                            )
+                                            if (index < displayTracks.lastIndex) {
+                                                NetworkRowDivider(cardSize)
                                             }
                                         }
-                                        if (row.size == 1) {
-                                            Spacer(Modifier.weight(1f))
+                                    }
+                                }
+
+                                NetworkTab.ALBUMS -> {
+                                    if (displayAlbums.isEmpty() && !searchPendingForTab) {
+                                        item(key = "network-albums-empty", contentType = "empty") {
+                                            MessageState(
+                                                message = when {
+                                                    isSearchActive -> stringResource(
+                                                        R.string.network_layout_no_albums_match,
+                                                        searchQuery.trim(),
+                                                    )
+                                                    syncing -> stringResource(R.string.network_layout_syncing_albums)
+                                                    else -> stringResource(R.string.network_layout_empty_albums)
+                                                },
+                                            )
+                                        }
+                                    } else if (isGrid) {
+                                        networkGridRows(
+                                            items = displayAlbums,
+                                            columns = gridColumns,
+                                            cardSize = cardSize,
+                                            keyPrefix = "alb-grid",
+                                            contentType = "alb-grid-c$gridColumns",
+                                            keyOf = { it.stableKey },
+                                        ) { _, item ->
+                                            NetworkAlbumGridCard(
+                                                item = item,
+                                                cardSize = cardSize,
+                                                credentialRevision = credentialRevision,
+                                                borderColor = artBorderColor,
+                                                onClick = { activeDetail = NetworkDetail.Album(item.group.key) },
+                                            )
+                                        }
+                                    } else {
+                                        itemsIndexed(
+                                            items = displayAlbums,
+                                            key = { _, item -> item.stableKey },
+                                            contentType = { _, _ -> "alb-list" },
+                                        ) { index, item ->
+                                            NetworkAlbumListRow(
+                                                item = item,
+                                                cardSize = cardSize,
+                                                credentialRevision = credentialRevision,
+                                                borderColor = artBorderColor,
+                                                onClick = { activeDetail = NetworkDetail.Album(item.group.key) },
+                                            )
+                                            if (index < displayAlbums.lastIndex) {
+                                                NetworkRowDivider(cardSize)
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        }
 
-                        NetworkTab.ARTISTS -> {
-                            if (filteredArtists.isEmpty()) {
-                                item(key = "network-artists-empty") {
-                                    MessageState(
-                                        message = if (searchQuery.isNotBlank()) {
-                                            "No artists match \"$searchQuery\""
-                                        } else if (syncing) {
-                                            "Syncing artists from Navidrome…"
-                                        } else {
-                                            "No artists cached yet."
-                                        },
-                                    )
+                                NetworkTab.ARTISTS -> {
+                                    if (displayArtists.isEmpty() && !searchPendingForTab) {
+                                        item(key = "network-artists-empty", contentType = "empty") {
+                                            MessageState(
+                                                message = when {
+                                                    isSearchActive -> stringResource(
+                                                        R.string.network_layout_no_artists_match,
+                                                        searchQuery.trim(),
+                                                    )
+                                                    syncing -> stringResource(R.string.network_layout_syncing_artists)
+                                                    else -> stringResource(R.string.network_layout_empty_artists)
+                                                },
+                                            )
+                                        }
+                                    } else if (isGrid) {
+                                        networkGridRows(
+                                            items = displayArtists,
+                                            columns = gridColumns,
+                                            cardSize = cardSize,
+                                            keyPrefix = "art-grid",
+                                            contentType = "art-grid-c$gridColumns",
+                                            keyOf = { it.stableKey },
+                                        ) { _, item ->
+                                            NetworkArtistGridCard(
+                                                item = item,
+                                                cardSize = cardSize,
+                                                columns = gridColumns,
+                                                credentialRevision = credentialRevision,
+                                                borderColor = artBorderColor,
+                                                onClick = { activeDetail = NetworkDetail.Artist(item.group.key) },
+                                            )
+                                        }
+                                    } else {
+                                        itemsIndexed(
+                                            items = displayArtists,
+                                            key = { _, item -> item.stableKey },
+                                            contentType = { _, _ -> "art-list" },
+                                        ) { index, item ->
+                                            NetworkArtistListRow(
+                                                item = item,
+                                                cardSize = cardSize,
+                                                credentialRevision = credentialRevision,
+                                                borderColor = artBorderColor,
+                                                onClick = { activeDetail = NetworkDetail.Artist(item.group.key) },
+                                            )
+                                            if (index < displayArtists.lastIndex) {
+                                                NetworkRowDivider(cardSize)
+                                            }
+                                        }
+                                    }
                                 }
-                            } else {
-                                itemsIndexed(
-                                    items = filteredArtists,
-                                    key = { _, artist -> "artist-${artist.key}" },
-                                ) { index, artist ->
-                                    NavidromeArtistRow(
-                                        artist = artist,
-                                        onClick = { activeDetail = NetworkDetail.Artist(artist.key) },
-                                    )
-                                    if (index < filteredArtists.lastIndex) {
-                                        HorizontalDivider(
-                                            modifier = Modifier.padding(start = ROW_DIVIDER_INSET),
-                                            thickness = 0.5.dp,
-                                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-                                        )
+
+                                NetworkTab.PLAYLISTS -> {
+                                    if (isGrid) {
+                                        val includeCreateCard = !isSearchActive
+                                        val totalSlots = displayPlaylists.size + if (includeCreateCard) 1 else 0
+                                        if (totalSlots == 0 && !searchPendingForTab) {
+                                            item(key = "network-playlists-empty", contentType = "empty") {
+                                                MessageState(
+                                                    message = stringResource(
+                                                        R.string.network_layout_no_playlists_match,
+                                                        searchQuery.trim(),
+                                                    ),
+                                                )
+                                            }
+                                        } else {
+                                            val safeColumns = gridColumns.coerceAtLeast(1)
+                                            val rowCount = (totalSlots + safeColumns - 1) / safeColumns
+                                            items(
+                                                count = rowCount,
+                                                key = { rowIndex ->
+                                                    val start = rowIndex * safeColumns
+                                                    if (includeCreateCard && start == 0) {
+                                                        "pl-grid-c$safeColumns:new"
+                                                    } else {
+                                                        val itemIdx = start - if (includeCreateCard) 1 else 0
+                                                        "pl-grid-c$safeColumns:${displayPlaylists[itemIdx].stableKey}"
+                                                    }
+                                                },
+                                                contentType = { "pl-grid-c$safeColumns" },
+                                            ) { rowIndex ->
+                                                val start = rowIndex * safeColumns
+                                                val end = minOf(start + safeColumns, totalSlots)
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = PAGE_GUTTER)
+                                                        .padding(bottom = cardSize.gridRowBottomPadding),
+                                                    horizontalArrangement = Arrangement.spacedBy(cardSize.gridSpacing),
+                                                ) {
+                                                    for (slot in start until end) {
+                                                        Box(Modifier.weight(1f)) {
+                                                            if (includeCreateCard && slot == 0) {
+                                                                NetworkNewPlaylistGridCard(
+                                                                    cardSize = cardSize,
+                                                                    onClick = { createPlaylistSeedIds = emptyList() },
+                                                                )
+                                                            } else {
+                                                                val item = displayPlaylists[
+                                                                    slot - if (includeCreateCard) 1 else 0,
+                                                                ]
+                                                                NetworkPlaylistGridCard(
+                                                                    item = item,
+                                                                    cardSize = cardSize,
+                                                                    credentialRevision = credentialRevision,
+                                                                    borderColor = artBorderColor,
+                                                                    onClick = {
+                                                                        activeDetail = NetworkDetail.Playlist(
+                                                                            item.playlist.id,
+                                                                        )
+                                                                    },
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    val missing = safeColumns - (end - start)
+                                                    if (missing > 0) {
+                                                        repeat(missing) { Spacer(Modifier.weight(1f)) }
+                                                    }
+                                                }
+                                            }
+                                            if (displayPlaylists.isEmpty() && !searchPendingForTab) {
+                                                item(key = "network-playlists-empty-hint", contentType = "empty") {
+                                                    MessageState(
+                                                        message = if (syncing) {
+                                                            stringResource(R.string.network_layout_syncing_playlists)
+                                                        } else {
+                                                            stringResource(R.string.network_layout_empty_playlists)
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        if (!isSearchActive) {
+                                            item(key = "network-new-playlist", contentType = "pl-new") {
+                                                NetworkNewPlaylistListRow(
+                                                    cardSize = cardSize,
+                                                    onClick = { createPlaylistSeedIds = emptyList() },
+                                                )
+                                                NetworkRowDivider(cardSize)
+                                            }
+                                        }
+                                        if (displayPlaylists.isEmpty() && !searchPendingForTab) {
+                                            item(key = "network-playlists-empty", contentType = "empty") {
+                                                MessageState(
+                                                    message = when {
+                                                        isSearchActive -> stringResource(
+                                                            R.string.network_layout_no_playlists_match,
+                                                            searchQuery.trim(),
+                                                        )
+                                                        syncing -> stringResource(R.string.network_layout_syncing_playlists)
+                                                        else -> stringResource(R.string.network_layout_empty_playlists)
+                                                    },
+                                                )
+                                            }
+                                        } else {
+                                            itemsIndexed(
+                                                items = displayPlaylists,
+                                                key = { _, item -> item.stableKey },
+                                                contentType = { _, _ -> "pl-list" },
+                                            ) { index, item ->
+                                                NetworkPlaylistListRow(
+                                                    item = item,
+                                                    cardSize = cardSize,
+                                                    credentialRevision = credentialRevision,
+                                                    borderColor = artBorderColor,
+                                                    onClick = {
+                                                        activeDetail = NetworkDetail.Playlist(item.playlist.id)
+                                                    },
+                                                )
+                                                if (index < displayPlaylists.lastIndex) {
+                                                    NetworkRowDivider(cardSize)
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -553,8 +812,19 @@ fun NetworkScreen(
 
     if (showSettingsSheet) {
         NavidromeSettingsSheet(
-            hazeState = hazeState,
             onDismiss = { showSettingsSheet = false },
+        )
+    }
+
+    if (showLayoutSheet) {
+        NetworkLayoutSheet(
+            activeTab = selectedTab,
+            layoutState = layoutState,
+            onSelectViewType = { NetworkLayoutStore.setViewType(selectedTab, it) },
+            onSelectCardSize = NetworkLayoutStore::setCardSize,
+            onToggleQualityBadges = NetworkLayoutStore::setShowQualityBadges,
+            onResetDefaults = NetworkLayoutStore::resetDisplay,
+            onDismiss = { showLayoutSheet = false },
         )
     }
 
@@ -586,328 +856,146 @@ fun NetworkScreen(
     }
 }
 
-@Composable
-private fun HeaderCircleButton(
-    icon: ImageVector,
-    contentDescription: String,
-    enabled: Boolean,
-    loading: Boolean,
-    onClick: () -> Unit,
+/**
+ * Renders [items] as indexed multi-column rows inside the parent [LazyColumn]
+ * without allocating intermediate `chunked()` lists.
+ */
+private fun <T> LazyListScope.networkGridRows(
+    items: List<T>,
+    columns: Int,
+    cardSize: NetworkCardSize,
+    keyPrefix: String,
+    contentType: String,
+    keyOf: (T) -> String,
+    card: @Composable (index: Int, item: T) -> Unit,
 ) {
-    Box(
-        modifier = Modifier
-            .size(40.dp)
-            .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .border(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f), CircleShape)
-            .alpha(if (enabled || loading) 1f else 0.45f)
-            .clickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (loading) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(18.dp),
-                strokeWidth = 2.dp,
-                color = MaterialTheme.colorScheme.onBackground,
-            )
-        } else {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                tint = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier.size(19.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun UnconfiguredCard(
-    onConnectClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val shape = RoundedCornerShape(22.dp).continuous()
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .border(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f), shape)
-            .padding(horizontal = 24.dp, vertical = 32.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(64.dp)
-                .clip(RoundedCornerShape(18.dp).continuous())
-                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = SfIcons.Dns,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(30.dp),
-            )
-        }
-        Spacer(Modifier.height(18.dp))
-        Text(
-            text = "Connect Your Navidrome Server",
-            style = MaterialTheme.typography.titleLarge,
-            color = MaterialTheme.colorScheme.onBackground,
-            textAlign = TextAlign.Center,
-        )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = "Browse your lossless library, smart playlists, and albums offline, with instant local matching and automatic YouTube fallback when away.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-        )
-        Spacer(Modifier.height(22.dp))
-        Box(
+    val safeColumns = columns.coerceAtLeast(1)
+    val rowCount = (items.size + safeColumns - 1) / safeColumns
+    items(
+        count = rowCount,
+        key = { rowIndex ->
+            val start = rowIndex * safeColumns
+            "$keyPrefix-c$safeColumns:${keyOf(items[start])}"
+        },
+        contentType = { contentType },
+    ) { rowIndex ->
+        val start = rowIndex * safeColumns
+        val end = minOf(start + safeColumns, items.size)
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(48.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(MaterialTheme.colorScheme.primary)
-                .clickable(onClick = onConnectClick),
-            contentAlignment = Alignment.Center,
+                .padding(horizontal = PAGE_GUTTER)
+                .padding(bottom = cardSize.gridRowBottomPadding),
+            horizontalArrangement = Arrangement.spacedBy(cardSize.gridSpacing),
         ) {
-            Text(
-                text = "Connect Server",
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onPrimary,
-            )
-        }
-    }
-}
-
-@Composable
-private fun NewNavidromePlaylistRow(onClick: () -> Unit) {
-    val shape = RoundedCornerShape(8.dp)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = PAGE_GUTTER, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(52.dp)
-                .clip(shape)
-                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = BitChordIcons.Plus,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(22.dp),
-            )
-        }
-        Spacer(Modifier.width(14.dp))
-        Text(
-            text = "New Playlist",
-            style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.onBackground,
-            modifier = Modifier.weight(1f),
-        )
-    }
-}
-
-@Composable
-private fun NavidromePlaylistRow(
-    playlist: NavidromePlaylist,
-    onClick: () -> Unit,
-) {
-    val shape = RoundedCornerShape(8.dp)
-    val artUrl = remember(playlist.coverArtId) {
-        NavidromeIndex.coverArtUrl(playlist.coverArtId, ROW_ART_PX)
-    }
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = PAGE_GUTTER, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(52.dp)
-                .clip(shape)
-                .thumbnailBorder(shape),
-        ) {
-            CoverPlaceholder(
-                icon = Icons.AutoMirrored.Rounded.QueueMusic,
-                modifier = Modifier.matchParentSize(),
-                iconFraction = 0.46f,
-            )
-            if (artUrl != null) {
-                AsyncImage(
-                    model = artUrl,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.matchParentSize(),
-                )
-            }
-        }
-        Spacer(Modifier.width(14.dp))
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-            ) {
-                Text(
-                    text = playlist.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onBackground,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                if (playlist.isSmart) {
-                    SmartPlaylistBadge()
+            for (index in start until end) {
+                Box(Modifier.weight(1f)) {
+                    card(index, items[index])
                 }
             }
-            Text(
-                text = formatPlaylistSummary(playlist),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        Spacer(Modifier.width(8.dp))
-        Icon(
-            imageVector = BitChordIcons.ChevronRight,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(16.dp),
-        )
-    }
-}
-
-@Composable
-private fun NavidromeAlbumCard(
-    album: NavidromeAlbumGroup,
-    onClick: () -> Unit,
-) {
-    val shape = RoundedCornerShape(12.dp)
-    val artUrl = remember(album.coverArtId) {
-        NavidromeIndex.coverArtUrl(album.coverArtId, CARD_ART_PX)
-    }
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .clickable(onClick = onClick)
-            .padding(2.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(1f)
-                .clip(shape)
-                .thumbnailBorder(shape),
-        ) {
-            CoverPlaceholder(
-                icon = Icons.Rounded.Album,
-                modifier = Modifier.matchParentSize(),
-                iconFraction = 0.36f,
-            )
-            if (artUrl != null) {
-                AsyncImage(
-                    model = artUrl,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.matchParentSize(),
-                )
+            val missing = safeColumns - (end - start)
+            if (missing > 0) {
+                repeat(missing) { Spacer(Modifier.weight(1f)) }
             }
         }
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = album.title,
-            style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.onBackground,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            text = "${album.artist} · ${formatSongCount(album.tracks.size)}",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
 
 @Composable
-private fun NavidromeArtistRow(
-    artist: NavidromeArtistGroup,
-    onClick: () -> Unit,
+private fun NetworkStatusBanner(
+    accentColor: Color,
+    message: String,
+    actionLabel: String,
+    actionEnabled: Boolean,
+    onAction: () -> Unit,
 ) {
-    val artUrl = remember(artist.coverArtId) {
-        NavidromeIndex.coverArtUrl(artist.coverArtId, ROW_ART_PX)
-    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = PAGE_GUTTER, vertical = 9.dp),
+            .padding(horizontal = PAGE_GUTTER)
+            .padding(bottom = 10.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(accentColor.copy(alpha = 0.12f))
+            .border(0.5.dp, accentColor.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             modifier = Modifier
-                .size(52.dp)
+                .size(7.dp)
                 .clip(CircleShape)
-                .thumbnailBorder(CircleShape),
-        ) {
-            CoverPlaceholder(
-                icon = Icons.Rounded.Person,
-                modifier = Modifier.matchParentSize(),
-                iconFraction = 0.5f,
-            )
-            if (artUrl != null) {
-                AsyncImage(
-                    model = artUrl,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.matchParentSize(),
-                )
-            }
-        }
-        Spacer(Modifier.width(14.dp))
-        Column(
+                .background(accentColor),
+        )
+        Spacer(Modifier.width(9.dp))
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = accentColor,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(
-                text = artist.name,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onBackground,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = "${formatAlbumCount(artist.albumCount)} · ${formatSongCount(artist.tracks.size)}",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
+        )
         Spacer(Modifier.width(8.dp))
-        Icon(
-            imageVector = BitChordIcons.ChevronRight,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(16.dp),
+        Text(
+            text = actionLabel,
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.W700),
+            color = accentColor,
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(enabled = actionEnabled, onClick = onAction)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
         )
     }
+}
+
+@Composable
+private fun networkCountLabel(
+    tab: NetworkTab,
+    visibleCount: Int,
+    totalCount: Int,
+    isFiltered: Boolean,
+): String {
+    val totalLabel = when (tab) {
+        NetworkTab.SONGS -> pluralStringResource(R.plurals.song_count_plural, totalCount, totalCount)
+        NetworkTab.ALBUMS -> pluralStringResource(R.plurals.album_count, totalCount, totalCount)
+        NetworkTab.ARTISTS -> pluralStringResource(R.plurals.artist_count, totalCount, totalCount)
+        NetworkTab.PLAYLISTS -> pluralStringResource(
+            R.plurals.network_layout_playlist_count,
+            totalCount,
+            totalCount,
+        )
+    }
+    return if (isFiltered) {
+        stringResource(R.string.network_layout_filtered_count, visibleCount, totalLabel)
+    } else {
+        totalLabel
+    }
+}
+
+@Composable
+internal fun NetworkServerRow(onClick: () -> Unit) {
+    val serverUrl by NavidromeConfig.serverUrl.collectAsStateWithLifecycle()
+    val username by NavidromeConfig.username.collectAsStateWithLifecycle()
+    val enabled by NavidromeConfig.enabled.collectAsStateWithLifecycle()
+    val probe by NavidromeProbe.status.collectAsStateWithLifecycle()
+    val tracks by NavidromeIndex.tracks.collectAsStateWithLifecycle()
+    val syncing by NavidromeIndex.syncing.collectAsStateWithLifecycle()
+    val configured = serverUrl.isNotBlank() && username.isNotBlank() && NavidromeConfig.isConfigured()
+    val count = pluralStringResource(R.plurals.song_count_plural, tracks.size, tracks.size)
+    SettingsRow(
+        icon = SfIcons.Dns,
+        title = stringResource(R.string.network_server),
+        subtitle = when {
+            !configured -> stringResource(R.string.network_setup)
+            syncing -> stringResource(R.string.network_syncing)
+            else -> "$username · $count"
+        },
+        trailing = if (configured) {
+            {
+                val (color, label) = statusPillLabel(configured, enabled, probe)
+                NetworkStatusPill(dotColor = color, label = label)
+            }
+        } else null,
+        onClick = onClick,
+    )
 }

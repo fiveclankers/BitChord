@@ -22,6 +22,16 @@ class UpdateAssetSelectionTest {
     ).jsonObject
 
     @Test
+    fun ariaOnlyOffersTheMatchingForkApk() {
+        val phone = Json.parseToJsonElement(release.toString().replace("BitChord-", "Aria-")).jsonObject
+        val abis = listOf("arm64-v8a")
+        assertEquals("Aria-", BuildConfig.UPDATE_APK_PREFIX)
+        assertNull(AppUpdateChecker.selectUpdateApk(release, abis, BuildConfig.UPDATE_APK_PREFIX))
+        val selected = AppUpdateChecker.selectUpdateApk(phone, abis, BuildConfig.UPDATE_APK_PREFIX)
+        assertEquals("Aria-v1.9.1_arm64-v8a.apk", selected?.name)
+    }
+
+    @Test
     fun `the device ABI split wins over the universal APK`() {
         val asset = AppUpdateChecker.selectUpdateApk(release, listOf("arm64-v8a", "armeabi-v7a"), "BitChord-")
         assertEquals("BitChord-v1.9.1_arm64-v8a.apk", asset?.name)

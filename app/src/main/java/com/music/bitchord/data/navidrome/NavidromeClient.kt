@@ -63,7 +63,9 @@ object NavidromeClient {
             .connectTimeout(1200, TimeUnit.MILLISECONDS)
             .readTimeout(1200, TimeUnit.MILLISECONDS)
             .callTimeout(1500, TimeUnit.MILLISECONDS)
-            .retryOnConnectionFailure(false)
+            // A pooled keep-alive can expire between songs. Let OkHttp retry
+            // this read-only ping on a fresh socket within the same deadline.
+            .retryOnConnectionFailure(true)
             .build()
     }
 

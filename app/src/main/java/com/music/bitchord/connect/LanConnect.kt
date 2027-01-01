@@ -35,7 +35,8 @@ import com.music.bitchord.playback.PlaybackService
 import com.music.bitchord.playback.QueueShuffle
 import com.music.bitchord.playback.cast.CastController
 import com.music.bitchord.playback.cast.RemoteSpeaker
-import com.music.bitchord.playback.playSongs
+import com.music.bitchord.playback.startQueue
+import com.music.bitchord.playback.toMediaItem
 import com.music.bitchord.playback.toSong
 import com.music.bitchord.playback.toggleAutoplay
 import com.music.bitchord.playback.toggleShuffle
@@ -418,6 +419,8 @@ object LanConnect {
 
     /** The output drawer's row for a desktop. Main thread. */
     fun selectPeer(id: String) {
+        disconnectedSpeaker = null
+        cancelLoad()
         if (speaker?.peerId == id && speaker?.active == true) return
         // One speaker at a time: a receiver lets go first, and the desktop
         // picks the queue up from where the phone's player is.
@@ -439,13 +442,16 @@ object LanConnect {
      * with nothing sent to it. A moment late, so the queue that follows the
      * report has arrived too.
      */
+    private var disconnectedSpeaker: String? = null
+
     private fun followPeerSoon(id: String) {
         main.postDelayed({ followPeer(id) }, FOLLOW_DELAY_MS)
     }
 
     private fun followPeer(id: String) {
         val peer = _peers.value.firstOrNull { it.id == id } ?: return
-        val state = peer.state?.takeIf { it.active && it.playing } ?: return
+        if (incoming != null) return
+        val state = peer.state?.takeIf { it.active && (it.playing || disconnectedSpeaker == id) } ?: return
         if (speaker?.active == true) return
         if (CastController.state.value.casting || WearBridge.watchOutput.value.active) return
         if (com.music.bitchord.data.listentogether.ListenTogether.state.value.inParty) return
@@ -454,19 +460,17 @@ object LanConnect {
             // Nothing has played here yet: wake the playback service, and
             // follow once its speaker exists, if the desktop still plays.
             withController {
-                main.post {
-                    val now = _peers.value.firstOrNull { it.id == id }
-                    val st = now?.state?.takeIf { it.active && it.playing } ?: return@post
-                    if (speaker?.active != true) speaker?.attach(id, st, now.queue)
-                }
+                main.post { if (speaker != null) followPeer(id) }
             }
             return
         }
+        disconnectedSpeaker = null
         s.attach(id, state, peer.queue)
     }
 
     /** Take the music back from the desktop onto this phone. */
     fun leavePeer(resumeHere: Boolean = true) {
+        disconnectedSpeaker = null
         speaker?.takeIf { it.active }?.stop(resumeHere)
     }
 
@@ -701,7 +705,7 @@ object LanConnect {
         if (nsdListener != null || port == 0) return
         val nsd = app.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
         val info = NsdServiceInfo().apply {
-            serviceName = _name.value.ifBlank { "BitChord" }
+            serviceName = _name.value.ifBlank { "Aria" }
             serviceType = ConnectProtocol.SERVICE_TYPE
             setPort(this@LanConnect.port)
             setAttribute("id", store?.deviceId)
@@ -892,12 +896,12 @@ object LanConnect {
                         onMain { addPeer(hello) }
                         continue
                     }
-                    onMain { dispatch(id, message) }
+                    onMain { if (sessions[id] === this) dispatch(id, message) }
                 }
             } finally {
                 writer?.cancel()
                 outbox.close()
-                if (registered && sessions.remove(id, this)) onMain { removePeer(id) }
+                if (registered && sessions.remove(id, this)) onMain { if (sessions[id] == null) removePeer(id) }
             }
         }
     }
@@ -913,11 +917,17 @@ object LanConnect {
         // just connected can follow what plays there straight away.
         sessions[hello.id]?.send(Control("sync"))
         startPublishing()
+        // A second connection must see the queue even if it hasn't changed.
+        withController { publishNow() }
     }
 
     private fun removePeer(id: String) {
         _peers.update { list -> list.filterNot { it.id == id } }
-        if (speaker?.peerId == id && speaker?.active == true) speaker?.onPeerGone()
+        if (incoming?.from == id) cancelLoad()
+        if (speaker?.peerId == id && speaker?.active == true) {
+            disconnectedSpeaker = id
+            speaker?.onPeerGone()
+        }
         if (_peers.value.isEmpty()) stopPublishing()
     }
 
@@ -935,17 +945,24 @@ object LanConnect {
                 // change, so taking the music back here isn't undone by the
                 // desktop's next report.
                 val wasPlaying = before?.active == true && before.playing
-                if (message.active && message.playing && !wasPlaying) followPeerSoon(from)
+                if (message.active && ((message.playing && !wasPlaying) || disconnectedSpeaker == from)) {
+                    followPeerSoon(from)
+                }
             }
             is Queue -> {
                 updatePeer(from) { it.copy(queue = message) }
                 speaker?.takeIf { it.peerId == from }?.onQueue(message)
             }
             is Load -> receiveLoad(from, message)
-            is Control -> receiveControl(message)
+            is Control -> {
+                // A seek immediately after choosing a song belongs to the new queue.
+                val pending = incoming
+                if (pending == null) receiveControl(message)
+                else if (pending.from == from) pending.defer(message)
+            }
             is Release -> {
-                // The desktop took the music back from this phone.
-                if (speaker?.peerId != from || speaker?.active != true) withController { it.pause() }
+                if (incoming?.from == from) cancelLoad()
+                if (message.stop && speaker?.active != true) withController { it.pause() }
             }
             is DeviceInfo -> {
                 store?.rename(from, message.name)
@@ -965,8 +982,25 @@ object LanConnect {
         }
     }
 
+    private var loadJob: Job? = null
+    private var incoming: IncomingQueue? = null
+
+    private fun cancelLoad() {
+        incoming = null
+        loadJob?.cancel()
+        loadJob = null
+    }
+
     /** A desktop handing its music to this phone. */
     private fun receiveLoad(from: String, load: Load) {
+        if (load.index !in load.tracks.indices || !isPortable(load.tracks[load.index].id)) {
+            sessions[from]?.send(ConnectError("unplayable"))
+            return
+        }
+        cancelLoad()
+        disconnectedSpeaker = null
+        val pending = IncomingQueue(from)
+        incoming = pending
         if (speaker?.active == true) {
             // When the same desktop is handing playback over to us, detach silently so
             // we don't send Pause/Release back and clear its newly selected remote_peer.
@@ -975,16 +1009,28 @@ object LanConnect {
         if (CastController.state.value.casting) CastController.disconnect(resumeHere = false)
         if (WearBridge.watchOutput.value.active) WearBridge.leaveWatchOutput()
         val songs = load.tracks.map { it.toSong() }
-        if (songs.isEmpty()) return
         val name = _peers.value.firstOrNull { it.id == from }?.name
-        withController { c ->
-            scope.launch(Dispatchers.Main) {
+        loadJob = scope.launch(Dispatchers.Main) {
+            try {
+                val ready = CompletableDeferred<MediaController>()
+                withController { ready.complete(it) }
+                val c = withTimeoutOrNull(10_000L) { ready.await() }
+                if (c == null) {
+                    sessions[from]?.send(ConnectError("unplayable"))
+                    return@launch
+                }
+                c.startQueue(songs, load.index, load.playing, load.shuffle) {
+                    pending.initialPosition(load.positionMs)
+                }
                 c.repeatMode = Repeat.toPlayer(load.repeat)
-                c.playSongs(songs, load.index.coerceIn(songs.indices))
-                c.seekTo(c.currentMediaItemIndex, load.positionMs.coerceAtLeast(0L))
-                if (!load.playing) c.pause()
-                publishNow()
+                windowStart = 0
+                pending.applyControls(::receiveControl)
                 if (name != null) toast(app.getString(R.string.connect_now_playing_here, name))
+            } finally {
+                if (incoming === pending) {
+                    incoming = null
+                    publishNow()
+                }
             }
         }
     }
@@ -1005,6 +1051,15 @@ object LanConnect {
         }
         withController { c ->
             when (control.action) {
+                "sync" -> {
+                    publishNow()
+                    return@withController
+                }
+                "enqueue" -> {
+                    val items = control.tracks.take(ConnectProtocol.QUEUE_AHEAD)
+                        .filter { isPortable(it.id) }.map { it.toSong().toMediaItem() }
+                    if (items.isNotEmpty()) c.addMediaItems(items)
+                }
                 "play" -> {
                     if (c.playbackState == Player.STATE_IDLE) c.prepare()
                     if (c.playbackState == Player.STATE_ENDED) c.seekTo(0L)
@@ -1012,7 +1067,12 @@ object LanConnect {
                 }
                 "pause" -> c.pause()
                 "stop" -> c.pause()
-                "seek" -> control.positionMs?.let { c.seekTo(it.coerceAtLeast(0L)) }
+                "seek" -> control.positionMs?.let { ms ->
+                    // Media3 can withhold SEEK_IN_CURRENT_MEDIA_ITEM while it
+                    // discovers the duration. An indexed seek also works then.
+                    val at = c.currentMediaItemIndex
+                    if (at in 0 until c.mediaItemCount) c.seekTo(at, ms.coerceAtLeast(0L))
+                }
                 "next" -> c.seekToNextMediaItem()
                 "previous" -> c.seekToPrevious()
                 "repeat" -> c.repeatMode = Repeat.toPlayer(control.repeat)
@@ -1149,6 +1209,8 @@ object LanConnect {
     private fun publishNow() = publish(force = true)
 
     private fun publish(force: Boolean, queue: Boolean = true) {
+        // Until the swap completes, the controller still describes the old song.
+        if (incoming != null) return
         val c = controller?.takeIf { it.isConnected } ?: return
         if (sessions.isEmpty()) return
         val remote = speaker?.active == true || CastController.state.value.casting || WearBridge.watchOutput.value.active
@@ -1160,7 +1222,9 @@ object LanConnect {
             buffering = c.playbackState == Player.STATE_BUFFERING,
             ended = c.playbackState == Player.STATE_ENDED,
             track = item?.toSong()?.toConnect(),
-            positionMs = c.currentPosition.coerceAtLeast(0L),
+            // A mirrored desktop clock is not local playback. Sending it back
+            // as a paused playhead looks like a new seek every poll.
+            positionMs = if (remote) 0L else c.currentPosition.coerceAtLeast(0L),
             durationMs = c.duration.takeIf { it != C.TIME_UNSET }?.coerceAtLeast(0L) ?: 0L,
             volume = localVolume(),
             repeat = Repeat.fromPlayer(c.repeatMode),
@@ -1186,8 +1250,8 @@ object LanConnect {
         if (!queue && !force) return
         val count = c.mediaItemCount
         val current = c.currentMediaItemIndex
-        if (count == 0 || current < 0 || remote) {
-            if (lastQueueIds != emptyList<String>() && !remote) {
+        if (count == 0 || current !in 0 until count || remote) {
+            if ((force || lastQueueIds != emptyList<String>()) && !remote) {
                 lastQueueIds = emptyList()
                 sessions.values.forEach { it.send(Queue(emptyList(), 0)) }
             }

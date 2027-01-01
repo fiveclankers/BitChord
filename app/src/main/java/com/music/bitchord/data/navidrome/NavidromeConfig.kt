@@ -34,6 +34,11 @@ object NavidromeConfig {
     @Volatile
     private var passwordCache: String = ""
 
+    // Cover URLs contain account-specific authentication. Invalidate them even
+    // when the password changes without changing the server or username.
+    private val _credentialRevision = MutableStateFlow(0L)
+    val credentialRevision: StateFlow<Long> = _credentialRevision.asStateFlow()
+
     private val _serverUrl = MutableStateFlow("")
     val serverUrl: StateFlow<String> = _serverUrl.asStateFlow()
 
@@ -59,6 +64,7 @@ object NavidromeConfig {
         _serverUrl.value = normalizeUrl(store.getString(KEY_URL, "").orEmpty())
         _username.value = store.getString(KEY_USERNAME, "").orEmpty().trim()
         passwordCache = store.getString(KEY_PASSWORD, "").orEmpty()
+        _credentialRevision.value++
         _enabled.value = store.getBoolean(KEY_ENABLED, false)
         _preferOwnedOnYouTube.value = store.getBoolean(KEY_PREFER_OWNED_ON_YOUTUBE, true)
         val rawPolicy = store.getString(KEY_MOBILE_STREAM_POLICY, null)
@@ -87,6 +93,7 @@ object NavidromeConfig {
         _serverUrl.value = normalized
         _username.value = trimmedUser
         passwordCache = password
+        _credentialRevision.value++
         _enabled.value = enabled
         prefs?.edit()
             ?.putString(KEY_URL, normalized)
@@ -103,6 +110,7 @@ object NavidromeConfig {
         _serverUrl.value = ""
         _username.value = ""
         passwordCache = ""
+        _credentialRevision.value++
         _enabled.value = false
         prefs?.edit()
             ?.remove(KEY_URL)

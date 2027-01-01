@@ -160,6 +160,14 @@ object QueueShuffle {
         return false
     }
 
+    /** The speaker already arranged the items. Keep that order intact. */
+    internal fun acceptOrder(shuffled: Boolean) {
+        original = emptyList()
+        if (_enabled.value == shuffled) return
+        _enabled.value = shuffled
+        AppSettings.setShuffleEnabled(shuffled)
+    }
+
     fun toggle(player: Player) {
         val c = ctx
         if (c != null && !isCanonicalContextValid(player, c)) {
