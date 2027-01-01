@@ -765,6 +765,10 @@
     <string name="scrobble_timing">Scrobble timing</string>
     <string name="scrobble_tracks">Scrobble tracks</string>
     <string name="scrobble_tracks_subtitle">Log plays to your Last.fm timeline</string>
+    <string name="navidrome_server_forwards_lastfm" translatable="false">Navidrome forwards to Last.fm</string>
+    <string name="navidrome_server_forwards_lastfm_subtitle" translatable="false">Skip direct Last.fm scrobbles on Navidrome streams. Falls back to direct scrobbling if Navidrome is offline or rejects scrobble.view; Aria cannot confirm downstream delivery after Navidrome accepts a listen</string>
+    <string name="navidrome_server_forwards_listenbrainz" translatable="false">Navidrome forwards to ListenBrainz</string>
+    <string name="navidrome_server_forwards_listenbrainz_subtitle" translatable="false">Skip direct ListenBrainz scrobbles on Navidrome streams. Falls back to direct scrobbling if Navidrome is offline or rejects scrobble.view; Aria cannot confirm downstream delivery after Navidrome accepts a listen</string>
     <string name="scrobbling_footer">Scrobble your listens to Last.fm, ListenBrainz and Resonance.</string>
     <string name="scrobbling_paused_footer">Last.fm and ListenBrainz are paused for this release and will return later. Existing connections remain saved.</string>
     <string name="search_this_folder">Search this folder</string>
@@ -1661,4 +1665,20 @@
     <string name="connect_footer">Works on the same Wi-Fi or Ethernet network, on this phone\'s hotspot, and over USB tethering. A paired PC reconnects by itself, even after a restart or an IP address change.</string>
     <string name="connect_download_pc">Download Sonora for PC</string>
     <string name="connect_download_pc_subtitle">The desktop app, free on GitHub</string>
+    <!-- Apple Music AAC via paired Sonora -->
+    <string name="apple_music_sonora_header" translatable="false">Apple Music via Sonora</string>
+    <string name="apple_music_sonora_enable" translatable="false">Play Apple Music through Sonora</string>
+    <string name="apple_music_sonora_enable_subtitle" translatable="false">Audio plays on your paired PC, not this phone.</string>
+    <string name="apple_music_sonora_auto_route" translatable="false">Auto-handoff to Sonora</string>
+    <string name="apple_music_sonora_auto_route_subtitle" translatable="false">Sends non-Navidrome tracks to your chosen PC automatically.</string>
+    <string name="apple_music_sonora_preferred_pc" translatable="false">Preferred Sonora PC</string>
+    <string name="apple_music_sonora_any_pc" translatable="false">Any connected PC</string>
+    <string name="apple_music_sonora_play_on_pc" translatable="false">Play on PC</string>
+    <string name="apple_music_sonora_play_on_phone" translatable="false">Play on phone</string>
+    <string name="apple_music_sonora_status_playing_apple" translatable="false">Playing Apple Music on %1$s</string>
+    <string name="apple_music_sonora_status_playing_pc" translatable="false">Playing on %1$s (desktop audio)</string>
+    <string name="apple_music_sonora_status_ready" translatable="false">Ready on %1$s (desktop audio)</string>
+    <string name="apple_music_sonora_status_preferred_offline" translatable="false">%1$s is offline — playing on this phone</string>
+    <string name="apple_music_sonora_status_waiting" translatable="false">No paired PC connected — playing on this phone</string>
+    <string name="apple_music_sonora_footer" translatable="false">Audio plays on your paired PC. Sign in to Apple Music and enable Apple Music matching in Sonora on desktop; otherwise Sonora plays its active desktop source. Playback on this phone always uses Navidrome or YouTube.</string>
 </resources>

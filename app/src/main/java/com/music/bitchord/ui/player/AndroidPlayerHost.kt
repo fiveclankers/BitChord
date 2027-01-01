@@ -2,6 +2,8 @@ package com.music.bitchord.ui.player
 
 import com.music.bitchord.wear.WearBridge
 import com.music.bitchord.connect.LanConnect
+import com.music.bitchord.connect.isAppleTrackId
+import com.music.bitchord.data.apple.AppleMusicConfig
 import android.content.Context
 import android.database.ContentObserver
 import android.media.AudioManager
@@ -201,14 +203,30 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
     }
 
     override val connectOutputs: StateFlow<List<ConnectOutputUi>> by lazy {
-        combine(LanConnect.peers, LanConnect.speakerPeer) { peers, speaker ->
+        combine(
+            LanConnect.peers,
+            LanConnect.speakerPeer,
+            AppleMusicConfig.pairedSonoraEnabled,
+        ) { peers, speaker, applePaired ->
             peers.map { peer ->
+                val isActive = peer.id == speaker
+                val peerTrack = peer.state?.takeIf { it.active }?.track
+                val playingApple = peerTrack?.id?.let(::isAppleTrackId) == true
+                val detail = when {
+                    isActive && playingApple -> "Playing Apple Music · audio on ${peer.name}"
+                    isActive -> "Playing on ${peer.name} (desktop audio)"
+                    peerTrack != null && peer.state?.playing == true && playingApple ->
+                        "Playing ${peerTrack.title} · Apple Music on ${peer.name}"
+                    applePaired -> "Audio plays on ${peer.name} · uses Sonora's desktop source"
+                    else -> null
+                }
                 ConnectOutputUi(
                     id = peer.id,
                     name = peer.name,
                     form = peer.form,
-                    active = peer.id == speaker,
-                    playing = peer.state?.takeIf { it.active && it.playing && peer.id != speaker }?.track?.title,
+                    active = isActive,
+                    playing = peer.state?.takeIf { it.active && it.playing && !isActive }?.track?.title,
+                    detail = detail,
                 )
             }
         }.stateIn(scope, SharingStarted.Eagerly, emptyList())

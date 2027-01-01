@@ -25,6 +25,10 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import androidx.media3.session.SessionToken
+import com.music.bitchord.connect.appleCatalogIdFromKey
+import com.music.bitchord.connect.appleTrackKey
+import com.music.bitchord.connect.isAppleTrackId
+import com.music.bitchord.data.apple.ApplePlaybackBridge
 import com.music.bitchord.data.model.ArtistRef
 import com.music.bitchord.data.model.NOTIFICATION_ART_PX
 import com.music.bitchord.data.model.PlaybackSourceType
@@ -866,6 +870,16 @@ fun Song.toMediaItem(): MediaItem {
                 .orEmpty()
             "bitchord://navidrome?id=${Uri.encode(songId)}$fallbackParam${matchQuery()}"
         }
+        isAppleTrackId(videoId) -> {
+            val catalogId = appleCatalogIdFromKey(videoId).orEmpty()
+            val fallbackParam = ApplePlaybackBridge.fallbackYoutubeId(videoId)
+                ?.let { "&$APPLE_FALLBACK_YOUTUBE_PARAM=${Uri.encode(it)}" }
+                .orEmpty()
+            val isrcParam = ApplePlaybackBridge.isrcFor(videoId)
+                ?.let { "&$TRACK_ISRC_PARAM=${Uri.encode(it)}" }
+                .orEmpty()
+            "bitchord://apple?id=${Uri.encode(catalogId)}$fallbackParam$isrcParam${matchQuery()}"
+        }
         // Title, artist and runtime ride along in the URI because they are what
         // a cross-source match is made on, and the resolver runs on ExoPlayer's
         // loader thread with nothing but a DataSpec in hand — see
@@ -886,7 +900,12 @@ fun Song.toMediaItem(): MediaItem {
         // resolves it — see [SourceResolver.substituteForYouTube] — and that
         // match is made on them, which the loader thread has no other way to
         // reach.
-        else -> "bitchord://watch?v=$videoId${matchQuery()}"
+        else -> {
+            val isrcParam = ApplePlaybackBridge.isrcFor(videoId)
+                ?.let { "&$TRACK_ISRC_PARAM=${Uri.encode(it)}" }
+                .orEmpty()
+            "bitchord://watch?v=$videoId$isrcParam${matchQuery()}"
+        }
     }
     return MediaItem.Builder()
         .setMediaId(videoId)
@@ -1024,6 +1043,7 @@ fun Song.hasYouTubeOriginal(): Boolean =
         !videoId.startsWith("file://") &&
         !isVideo &&
         !NavidromeIndex.isNavidromeKey(videoId) &&
+        !isAppleTrackId(videoId) &&
         SourceRegistry.parseTrackKey(videoId) == null
 
 /** A playback URI carrying this is explicitly requested YouTube, never a substitute. */
@@ -1031,6 +1051,12 @@ const val DIRECT_YOUTUBE_PARAMETER = "direct_youtube"
 
 /** Optional YouTube fallback video id carried on `bitchord://navidrome` URIs. */
 const val NAVIDROME_FALLBACK_YOUTUBE_PARAM = "fy"
+
+/** Optional YouTube fallback video id carried on `bitchord://apple` URIs. */
+const val APPLE_FALLBACK_YOUTUBE_PARAM = "fy"
+
+/** Optional ISRC carried on virtual playback URIs for cross-provider matching. */
+const val TRACK_ISRC_PARAM = "isrc"
 
 /**
  * Which track a playback URI is for, as a media id — the inverse of the URI
@@ -1054,6 +1080,7 @@ fun mediaIdIn(uri: Uri): String? = when (uri.authority) {
         if (configId != null && trackId != null) SourceRegistry.trackKey(configId, trackId) else null
     }
     "navidrome" -> uri.getQueryParameter("id")?.takeIf { it.isNotBlank() }?.let(NavidromeIndex::trackKey)
+    "apple" -> uri.getQueryParameter("id")?.let(::appleTrackKey)
     else -> uri.getQueryParameter("v")
 }
 

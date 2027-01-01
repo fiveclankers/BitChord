@@ -25,6 +25,7 @@ import androidx.media3.datasource.cache.SimpleCache
 import java.io.IOException
 import com.music.bitchord.data.innertube.StreamResolver
 import com.music.bitchord.data.model.Song
+import com.music.bitchord.connect.isAppleTrackId
 import com.music.bitchord.data.navidrome.NavidromeConfig
 import com.music.bitchord.data.navidrome.NavidromeIndex
 import com.music.bitchord.data.navidrome.NavidromeProbe
@@ -1432,7 +1433,7 @@ object AudioCache {
         //
         val upcomingById = upcoming.associateBy { it.mediaId }
         val videoIds = mediaIds.filter { SourceRegistry.parseTrackKey(it) == null }
-            .filter { !NavidromeIndex.isNavidromeKey(it) }
+            .filter { !NavidromeIndex.isNavidromeKey(it) && !isAppleTrackId(it) }
             // A track already on disk needs no reading ahead, and read-ahead
             // speaks only to googlevideo: warming one would spend mobile data
             // fetching a second copy of a file the listener deliberately saved,
@@ -1563,6 +1564,7 @@ object AudioCache {
         // a downloaded, Navidrome, or reverted track never reads this entry at all.
         if (SourceRegistry.parseTrackKey(id) != null ||
             NavidromeIndex.isNavidromeKey(id) ||
+            isAppleTrackId(id) ||
             id in Downloads.saved.value ||
             OriginalVersion.isPinned(id) ||
             shouldSkipForNavidrome(upcoming)
@@ -1624,7 +1626,7 @@ object AudioCache {
     data class Upcoming(val mediaId: String, val target: TrackMatcher.Target)
 
     private fun shouldSkipForNavidrome(upcoming: Upcoming): Boolean {
-        if (NavidromeIndex.isNavidromeKey(upcoming.mediaId)) return true
+        if (NavidromeIndex.isNavidromeKey(upcoming.mediaId) || isAppleTrackId(upcoming.mediaId)) return true
         if (!NavidromeConfig.isConfigured() ||
             !NavidromeConfig.enabled.value ||
             !NavidromeConfig.preferOwnedOnYouTube.value ||
@@ -2412,7 +2414,7 @@ object AudioCache {
      * from a track played earlier, or skipped back to — costs only the rest.
      */
     private suspend fun fetch(videoId: String, position: Long, length: Long) {
-        if (NavidromeIndex.isNavidromeKey(videoId)) return
+        if (NavidromeIndex.isNavidromeKey(videoId) || isAppleTrackId(videoId)) return
         fetch(videoId, Uri.parse("bitchord://watch?v=$videoId"), position, length)
     }
 

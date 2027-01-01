@@ -104,6 +104,8 @@ fun NavidromeSettingsSheet(
     val storedUsername by NavidromeConfig.username.collectAsStateWithLifecycle()
     val enabled by NavidromeConfig.enabled.collectAsStateWithLifecycle()
     val preferOwnedOnYouTube by NavidromeConfig.preferOwnedOnYouTube.collectAsStateWithLifecycle()
+    val serverForwardsLastFm by NavidromeConfig.serverForwardsLastFm.collectAsStateWithLifecycle()
+    val serverForwardsListenBrainz by NavidromeConfig.serverForwardsListenBrainz.collectAsStateWithLifecycle()
     val mobileStreamPolicy by NavidromeConfig.mobileStreamPolicy.collectAsStateWithLifecycle()
     val largeFileThresholdMb by NavidromeConfig.largeFileThresholdMb.collectAsStateWithLifecycle()
 
@@ -554,6 +556,72 @@ fun NavidromeSettingsSheet(
                     IosSwitch(
                         checked = enabled,
                         onCheckedChange = NavidromeConfig::setEnabled,
+                        enabled = configured,
+                    )
+                }
+
+                SheetRule()
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = configured) {
+                            NavidromeConfig.setServerForwardsLastFm(!serverForwardsLastFm)
+                        }
+                        .alpha(if (configured) 1f else 0.45f)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "Navidrome forwards to Last.fm",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "Skip direct Last.fm scrobbles on Navidrome streams. Falls back to direct scrobbling if Navidrome is offline or rejects scrobble.view; Aria cannot confirm downstream delivery after Navidrome accepts a listen.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    IosSwitch(
+                        checked = serverForwardsLastFm,
+                        onCheckedChange = NavidromeConfig::setServerForwardsLastFm,
+                        enabled = configured,
+                    )
+                }
+
+                SheetRule()
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = configured) {
+                            NavidromeConfig.setServerForwardsListenBrainz(!serverForwardsListenBrainz)
+                        }
+                        .alpha(if (configured) 1f else 0.45f)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "Navidrome forwards to ListenBrainz",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "Skip direct ListenBrainz scrobbles on Navidrome streams. Falls back to direct scrobbling if Navidrome is offline or rejects scrobble.view; Aria cannot confirm downstream delivery after Navidrome accepts a listen.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    IosSwitch(
+                        checked = serverForwardsListenBrainz,
+                        onCheckedChange = NavidromeConfig::setServerForwardsListenBrainz,
                         enabled = configured,
                     )
                 }

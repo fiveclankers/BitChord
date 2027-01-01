@@ -256,6 +256,8 @@ data class ConnectOutputUi(
     val active: Boolean,
     /** What it is playing by itself, when it is: shown under its name. */
     val playing: String? = null,
+    /** Optional explicit playback-device / provider detail shown under the PC name. */
+    val detail: String? = null,
 )
 
 /** What the output drawer needs to draw the watch's row. */

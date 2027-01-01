@@ -91,7 +91,10 @@ data class Ping(val at: Long) : ConnectMessage
 @kotlinx.serialization.SerialName("pong")
 data class Pong(val at: Long) : ConnectMessage
 
-/** A track either side can play: a YouTube video id or a `navidrome:<songId>` key. */
+/**
+ * A track either side can play: a YouTube video id, a `navidrome:<songId>` key,
+ * or an `apple:<digits>` Apple Music catalog track id.
+ */
 @Serializable
 data class ConnectTrack(
     val id: String,
@@ -104,8 +107,25 @@ data class ConnectTrack(
     val thumbnail: String? = null,
     val explicit: Boolean = false,
     val video: Boolean = false,
-    /** Original YouTube video id when [id] was resolved to a `navidrome:<songId>` track. */
+    /** Original YouTube video id when [id] was resolved to a `navidrome:<songId>` or `apple:<digits>` track. */
     val fallbackYoutubeId: String? = null,
+    /** Optional ISRC for cross-provider track matching (e.g. Navidrome / Apple Music). */
+    val isrc: String? = null,
+)
+
+/**
+ * Optional cross-device scrobble handoff state carried on Connect [State] and
+ * [Load] frames so transfer and take-back preserve actual listened time,
+ * original play start timestamp, and canonical credited service slugs
+ * (`"lastfm"`, `"listenbrainz"`, `"resonance"`, `"navidrome"`, etc.).
+ *
+ * Never carries account identifiers, usernames, API keys, or tokens.
+ */
+@Serializable
+data class ScrobbleHandoff(
+    val listenedMs: Long = 0L,
+    val startedAtMs: Long = 0L,
+    val credited: List<String> = emptyList(),
 )
 
 @Serializable
@@ -132,6 +152,8 @@ data class State(
      * rate between frames, so its bar keeps step through a mix.
      */
     val rate: Float = 1f,
+    /** Optional scrobble progress for take-back handoff (omitted when null or mirroring). */
+    val scrobble: ScrobbleHandoff? = null,
 ) : ConnectMessage
 
 @Serializable
@@ -154,6 +176,8 @@ data class Load(
     val playing: Boolean,
     val repeat: String = "off",
     val shuffle: Boolean = false,
+    /** Optional scrobble handoff state for the track at [index]. */
+    val scrobble: ScrobbleHandoff? = null,
 ) : ConnectMessage
 
 @Serializable
@@ -264,17 +288,37 @@ data class WireLyricLine(
 )
 
 private const val NAVIDROME_TRACK_PREFIX = "navidrome:"
+const val APPLE_TRACK_PREFIX = "apple:"
 private val YOUTUBE_TRACK_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
+private val APPLE_TRACK_ID_REGEX = Regex("^apple:[0-9]+$")
+
+/** Whether [id] is a bare 11-character YouTube video id. */
+fun isYoutubeTrackId(id: String): Boolean = YOUTUBE_TRACK_ID_REGEX.matches(id)
+
+/** Whether [id] is a non-empty `navidrome:<songId>` key. */
+fun isNavidromeTrackId(id: String): Boolean =
+    id.startsWith(NAVIDROME_TRACK_PREFIX) &&
+        id.length > NAVIDROME_TRACK_PREFIX.length &&
+        id.substring(NAVIDROME_TRACK_PREFIX.length).isNotBlank()
+
+/** Whether [id] is a portable Apple Music catalog track id (`apple:<digits>`). */
+fun isAppleTrackId(id: String): Boolean = APPLE_TRACK_ID_REGEX.matches(id)
+
+/** Extracts the numeric Apple catalog id from `apple:<digits>`, or null if invalid. */
+fun appleCatalogIdFromKey(id: String): String? =
+    id.removePrefix(APPLE_TRACK_PREFIX).takeIf { isAppleTrackId(id) }
+
+/** Formats a numeric Apple catalog id as `apple:<digits>`, or null if not digits-only. */
+fun appleTrackKey(catalogId: String): String? =
+    catalogId.trim().takeIf { it.isNotEmpty() && it.all(Char::isDigit) }?.let { "$APPLE_TRACK_PREFIX$it" }
 
 /**
- * Whether [id] can travel between BitChord Android and Sonora Desktop:
- * an 11-character YouTube video id or a non-empty `navidrome:<songId>` key.
+ * Whether [id] can travel between BitChord Android (Aria) and Sonora Desktop:
+ * an 11-character YouTube video id, a non-empty `navidrome:<songId>` key,
+ * or an `apple:<digits>` catalog track id.
  */
 fun isPortableTrackId(id: String): Boolean =
-    YOUTUBE_TRACK_ID_REGEX.matches(id) ||
-        (id.startsWith(NAVIDROME_TRACK_PREFIX) &&
-            id.length > NAVIDROME_TRACK_PREFIX.length &&
-            id.substring(NAVIDROME_TRACK_PREFIX.length).isNotBlank())
+    isYoutubeTrackId(id) || isNavidromeTrackId(id) || isAppleTrackId(id)
 
 object Repeat {
     fun fromPlayer(mode: Int): String = when (mode) {

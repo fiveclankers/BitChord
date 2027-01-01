@@ -69,6 +69,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.R
+import com.music.bitchord.connect.LanConnect
+import com.music.bitchord.connect.isAppleTrackId
+import com.music.bitchord.data.apple.AppleMusicConfig
 import com.music.bitchord.data.proxy.ProxyMode
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.permits
@@ -142,6 +145,12 @@ fun SourcesScreen(
     val smbShare by AppSettings.smbShare.collectAsStateWithLifecycle()
     val smbUsername by AppSettings.smbUsername.collectAsStateWithLifecycle()
     val smbPassword by AppSettings.smbPassword.collectAsStateWithLifecycle()
+    val applePairedEnabled by AppleMusicConfig.pairedSonoraEnabled.collectAsStateWithLifecycle()
+    val appleAutoRoute by AppleMusicConfig.autoRouteToSonora.collectAsStateWithLifecycle()
+    val applePreferredPeerId by AppleMusicConfig.preferredPeerId.collectAsStateWithLifecycle()
+    val connectPeers by LanConnect.peers.collectAsStateWithLifecycle()
+    val connectPaired by LanConnect.paired.collectAsStateWithLifecycle()
+    val speakerPeer by LanConnect.speakerPeer.collectAsStateWithLifecycle()
 
     /** Last known reachability per source, filled in as the probes come back. */
     val health = remember { mutableStateMapOf<String, SourceHealth>() }
@@ -313,6 +322,66 @@ fun SourcesScreen(
             AddSourceRow(
                 onClick = { onEditSource(SourceConfig(kind = SourceKind.ADDON)) },
             )
+        }
+
+        // Apple Music AAC via paired Sonora desktop playback (explicit opt-in).
+        val activeAppleSpeaker = connectPeers.firstOrNull { it.id == speakerPeer }
+        val preferredPairedPc = applePreferredPeerId?.let { id -> connectPaired.firstOrNull { it.id == id } }
+        val targetSonoraPeer = AppleMusicConfig.resolveTargetPeerId(
+            connectedPeerIds = connectPeers.map { it.id },
+            pairedSonoraEnabled = true,
+            preferredPeerId = applePreferredPeerId,
+        )?.let { id -> connectPeers.firstOrNull { it.id == id } }
+        val appleStatusSummary = when {
+            !applePairedEnabled -> stringResource(R.string.apple_music_sonora_enable_subtitle)
+            activeAppleSpeaker != null && activeAppleSpeaker.state?.track?.id?.let(::isAppleTrackId) == true ->
+                stringResource(R.string.apple_music_sonora_status_playing_apple, activeAppleSpeaker.name)
+            activeAppleSpeaker != null ->
+                stringResource(R.string.apple_music_sonora_status_playing_pc, activeAppleSpeaker.name)
+            targetSonoraPeer != null ->
+                stringResource(R.string.apple_music_sonora_status_ready, targetSonoraPeer.name)
+            preferredPairedPc != null ->
+                stringResource(R.string.apple_music_sonora_status_preferred_offline, preferredPairedPc.name)
+            else -> stringResource(R.string.apple_music_sonora_status_waiting)
+        }
+        SettingsGroup(
+            header = stringResource(R.string.apple_music_sonora_header),
+            footer = stringResource(R.string.apple_music_sonora_footer),
+        ) {
+            SettingsRow(
+                icon = SfIcons.GraphicEq,
+                title = stringResource(R.string.apple_music_sonora_enable),
+                subtitle = appleStatusSummary,
+                trailing = {
+                    IosSwitch(
+                        checked = applePairedEnabled,
+                        onCheckedChange = { AppleMusicConfig.setPairedSonoraEnabled(it) },
+                    )
+                },
+                onClick = { AppleMusicConfig.setPairedSonoraEnabled(!applePairedEnabled) },
+            )
+            if (applePairedEnabled) {
+                RowDivider()
+                SettingsRow(
+                    icon = SfIcons.Cloud,
+                    title = stringResource(R.string.apple_music_sonora_auto_route),
+                    subtitle = stringResource(R.string.apple_music_sonora_auto_route_subtitle),
+                    trailing = {
+                        IosSwitch(
+                            checked = appleAutoRoute,
+                            onCheckedChange = { on ->
+                                if (on) LanConnect.clearLocalOverride()
+                                AppleMusicConfig.setAutoRouteToSonora(on)
+                            },
+                        )
+                    },
+                    onClick = {
+                        val next = !appleAutoRoute
+                        if (next) LanConnect.clearLocalOverride()
+                        AppleMusicConfig.setAutoRouteToSonora(next)
+                    },
+                )
+            }
         }
 
         // A personal library rather than a catalogue in the order above: it

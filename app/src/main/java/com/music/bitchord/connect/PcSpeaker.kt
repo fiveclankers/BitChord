@@ -7,6 +7,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import com.music.bitchord.data.apple.ApplePlaybackBridge
 import com.music.bitchord.data.navidrome.NavidromeIndex
 import com.music.bitchord.data.navidrome.NavidromeProbe
 import com.music.bitchord.data.navidrome.ProbeState
@@ -42,6 +43,12 @@ internal class PcSpeaker(
     private val notPortable: (peer: String) -> Unit,
     /** Tell the listener the desktop rejected a track as unplayable, with optional reason. */
     private val onUnplayable: (peer: String, message: String?) -> Unit = { peer, _ -> notPortable(peer) },
+    /** Record a track id rejected or timed out by the desktop so auto-routing does not bounce it back. */
+    private val onRejectedMedia: (mediaId: String) -> Unit = {},
+    /** Captures local scrobble handoff progress just before handing playback to the desktop. */
+    private val captureScrobbleHandoff: (mediaId: String) -> ScrobbleHandoff? = { null },
+    /** Stages (or clears) a one-shot handoff when taking playback back from the desktop. */
+    private val onTakeBackHandoff: (matchIds: Set<String>, handoff: ScrobbleHandoff?) -> Unit = { _, _ -> },
     private val onChanged: () -> Unit,
 ) : RemoteSpeaker {
 
@@ -68,11 +75,15 @@ internal class PcSpeaker(
     private var sentIds: List<String> = emptyList()
     private var sentFallbacks: List<String?> = emptyList()
     private var sentWindowStart = 0
+    private var pendingOutgoingHandoff: Pair<Set<String>, ScrobbleHandoff>? = null
     private var localRepeatAt = 0L
     private var localShuffleAt = 0L
     private val main = Handler(Looper.getMainLooper())
     private val loadTimeoutRunnable = Runnable {
         if (!active || !loading) return@Runnable
+        val rejectedId = localPlayer()?.currentMediaItem?.mediaId
+            ?: sentWindow().getOrNull(sentIndex())
+        rejectedId?.let(onRejectedMedia)
         stop(resumeHere = true)
     }
 
@@ -115,11 +126,12 @@ internal class PcSpeaker(
         active = true
         val wasPlaying = player.playWhenReady && player.playbackState != Player.STATE_ENDED
         val position = player.currentPosition.coerceAtLeast(0L)
+        val handoff = captureScrobbleHandoff(item.mediaId)
         // Quiet first, then idle: a paused player keeps buffering whatever it
         // is moved to, and every move the desktop makes moves it.
         player.pause()
         player.stop()
-        load(player, position, play = wasPlaying)
+        load(player, position, play = wasPlaying, scrobble = handoff)
         sink?.onRemoteRouteChanged()
         changed()
     }
@@ -174,6 +186,23 @@ internal class PcSpeaker(
         val wasPlaying = wantsPlay
         val wasLoading = loading
         val position = positionMs
+        val takeBackHandoff: Pair<Set<String>, ScrobbleHandoff>? = if (resumeHere) {
+            if (!wasLoading) {
+                val track = s?.track
+                val extrapolated = s?.let {
+                    extrapolateScrobbleHandoff(it, statusAt, SystemClock.elapsedRealtime())
+                }
+                if (track != null && extrapolated != null) {
+                    buildMatchIdsForTrack(track) to extrapolated
+                } else {
+                    null
+                }
+            } else {
+                pendingOutgoingHandoff
+            }
+        } else {
+            null
+        }
         if (peer != null && notifyPeer) {
             // Paused first: the desktop stops on a Release only for music this
             // phone sent it, not for its own that this phone took up.
@@ -188,6 +217,11 @@ internal class PcSpeaker(
         sentIds = emptyList()
         sentFallbacks = emptyList()
         localShuffleAt = 0L
+        if (takeBackHandoff != null) {
+            onTakeBackHandoff(takeBackHandoff.first, takeBackHandoff.second)
+        } else if (resumeHere) {
+            onTakeBackHandoff(emptySet(), null)
+        }
         localPlayer()?.let { player ->
             val index = if (wasLoading) null else s?.track?.let { indexOf(player, it.id, it.fallbackYoutubeId) }
             if (index != null) player.seekTo(index, position) else player.seekTo(position)
@@ -406,6 +440,9 @@ internal class PcSpeaker(
         if (!active) return
         if (error.code == "unplayable") {
             val peer = peerId.orEmpty()
+            val rejectedId = localPlayer()?.currentMediaItem?.mediaId
+                ?: sentWindow().getOrNull(sentIndex())
+            rejectedId?.let(onRejectedMedia)
             main.removeCallbacks(loadTimeoutRunnable)
             onUnplayable(peer, error.message?.takeIf { it.isNotBlank() })
             stop(resumeHere = true)
@@ -414,12 +451,18 @@ internal class PcSpeaker(
 
     // ---- sending --------------------------------------------------------------------------
 
-    private fun load(player: Player, positionMs: Long, play: Boolean) {
+    private fun load(
+        player: Player,
+        positionMs: Long,
+        play: Boolean,
+        scrobble: ScrobbleHandoff? = null,
+    ) {
         val peer = peerId ?: return
         val (tracks, index) = window(player)
         if (tracks.isEmpty() || index < 0) return
         wantsPlay = play
         loading = true
+        pendingOutgoingHandoff = scrobble?.let { buildMatchIdsForTrack(tracks[index]) to it }
         appliedQueue = null
         mirror.clear()
         scheduleLoadTimeout()
@@ -436,6 +479,7 @@ internal class PcSpeaker(
                 playing = play,
                 repeat = Repeat.fromPlayer(player.repeatMode),
                 shuffle = QueueShuffle.enabled.value,
+                scrobble = scrobble,
             ),
         )
         if (!sent) stop(resumeHere = false)
@@ -485,13 +529,20 @@ internal class PcSpeaker(
     private fun sentIndex(): Int = sentIds.lastOrNull()?.removePrefix("@")?.toIntOrNull() ?: -1
 
     private fun connectTrackIdFor(mediaId: String): String {
-        if (NavidromeIndex.isNavidromeKey(mediaId)) return mediaId
+        if (NavidromeIndex.isNavidromeKey(mediaId) || isAppleTrackId(mediaId)) return mediaId
         if (NavidromeProbe.status.value.state != ProbeState.ONLINE) return mediaId
         return NavidromePlaybackBridge.matchedSongId(mediaId)?.let(NavidromeIndex::trackKey) ?: mediaId
     }
 
-    private fun matchesLocalId(track: ConnectTrack, mediaId: String?): Boolean =
-        mediaId != null && (mediaId == track.id || (track.fallbackYoutubeId != null && mediaId == track.fallbackYoutubeId))
+    private fun matchesLocalId(track: ConnectTrack, mediaId: String?): Boolean {
+        if (mediaId == null) return false
+        if (mediaId == track.id) return true
+        if (track.fallbackYoutubeId != null && mediaId == track.fallbackYoutubeId) return true
+        if (isAppleTrackId(mediaId) && ApplePlaybackBridge.fallbackYoutubeId(mediaId) == track.id) return true
+        if (NavidromeIndex.isNavidromeKey(mediaId) && NavidromePlaybackBridge.fallbackYoutubeId(mediaId) == track.id) return true
+        if (NavidromePlaybackBridge.matchedSongId(mediaId)?.let(NavidromeIndex::trackKey) == track.id) return true
+        return false
+    }
 
     private fun matchesSentTrack(
         incoming: ConnectTrack,
@@ -513,14 +564,29 @@ internal class PcSpeaker(
 
     private fun clearLoading() {
         loading = false
+        pendingOutgoingHandoff = null
         main.removeCallbacks(loadTimeoutRunnable)
+    }
+
+    private fun buildMatchIdsForTrack(track: ConnectTrack): Set<String> = buildSet {
+        addAll(connectTrackMatchIds(track))
+        if (NavidromeIndex.isNavidromeKey(track.id)) {
+            NavidromePlaybackBridge.fallbackYoutubeId(track.id)?.let(::add)
+        } else if (isAppleTrackId(track.id)) {
+            ApplePlaybackBridge.fallbackYoutubeId(track.id)?.let(::add)
+        } else {
+            NavidromePlaybackBridge.matchedSongId(track.id)?.let(NavidromeIndex::trackKey)?.let(::add)
+        }
     }
 
     private fun indexOf(player: Player, mediaId: String, fallbackMediaId: String? = null): Int? {
         val from = player.currentMediaItemIndex.coerceAtLeast(0)
         val matches: (Int) -> Boolean = { idx ->
             val id = player.getMediaItemAt(idx).mediaId
-            id == mediaId || (fallbackMediaId != null && id == fallbackMediaId)
+            id == mediaId ||
+                (fallbackMediaId != null && id == fallbackMediaId) ||
+                (isAppleTrackId(id) && ApplePlaybackBridge.fallbackYoutubeId(id) == mediaId) ||
+                (NavidromeIndex.isNavidromeKey(id) && NavidromePlaybackBridge.fallbackYoutubeId(id) == mediaId)
         }
         return (from until player.mediaItemCount).firstOrNull(matches)
             ?: (0 until from).firstOrNull(matches)

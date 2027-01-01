@@ -417,6 +417,7 @@ object NavidromeClient {
     suspend fun scrobble(
         songId: String,
         submission: Boolean,
+        timeMs: Long? = null,
         url: String = NavidromeConfig.serverUrl.value,
         username: String = NavidromeConfig.username.value,
         password: String = NavidromeConfig.currentPassword(),
@@ -424,15 +425,19 @@ object NavidromeClient {
         try {
             require(songId.isNotBlank()) { "Song ID is required" }
             val (baseUrl, user) = requireCredentials(url, username, password)
+            val params = buildList {
+                add("id" to songId)
+                add("submission" to submission.toString())
+                if (submission && timeMs != null && timeMs > 0L) {
+                    add("time" to timeMs.toString())
+                }
+            }
             val endpoint = buildEndpointUrl(
                 baseUrl = baseUrl,
                 endpoint = "scrobble.view",
                 username = user,
                 password = password,
-                params = listOf(
-                    "id" to songId,
-                    "submission" to submission.toString(),
-                ),
+                params = params,
             ) ?: error("Invalid Navidrome server URL")
             executeGet(endpoint, "scrobble.view")
             Result.success(Unit)

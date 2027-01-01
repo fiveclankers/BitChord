@@ -141,6 +141,12 @@ import com.music.bitchord.download.Downloads
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicLong
+import com.music.bitchord.connect.LanConnect
+import com.music.bitchord.connect.appleTrackKey
+import com.music.bitchord.connect.isAppleTrackId
+import com.music.bitchord.connect.isYoutubeTrackId
+import com.music.bitchord.data.apple.ApplePlaybackBridge
+import com.music.bitchord.data.apple.AppleRouteTelemetry
 import com.music.bitchord.data.Http
 import com.music.bitchord.auth.SignedIn
 import com.music.bitchord.data.LikeState
@@ -159,9 +165,13 @@ import com.music.bitchord.data.model.isUnresolvedSpotify
 import com.music.bitchord.data.remote.RemoteArtworkStore
 import com.music.bitchord.data.scrobbling.LastFM
 import com.music.bitchord.data.scrobbling.ListenBrainzManager
+import com.music.bitchord.data.scrobbling.PlaybackScrobbleTracker
 import com.music.bitchord.data.scrobbling.ResonanceManager
+import com.music.bitchord.data.scrobbling.ScrobbleActions
+import com.music.bitchord.data.scrobbling.ScrobbleConfig
 import com.music.bitchord.data.scrobbling.ScrobbleRetry
-import com.music.bitchord.data.scrobbling.ScrobbleManager
+import com.music.bitchord.data.scrobbling.ScrobbleSubmission
+import com.music.bitchord.data.scrobbling.primaryArtist
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.AudioQuality
 import com.music.bitchord.data.settings.BitPerfectMode
@@ -1104,37 +1114,15 @@ class PlaybackService : MediaLibraryService() {
      */
     private var consecutiveErrorSkips = 0
 
-    private var scrobbleManager: ScrobbleManager? = null
-    private var listenBrainzSong: Song? = null
-
-    private var listenBrainzStartMs: Long = 0L
-
-    private var listenBrainzDurationMs: Long? = null
+    private val scrobbleTracker = PlaybackScrobbleTracker(
+        elapsedClockMs = SystemClock::elapsedRealtime,
+        wallClockMs = System::currentTimeMillis,
+    )
+    private var scrobbleTickJob: Job? = null
     private val navidromeTelemetryByMediaId = ConcurrentHashMap<String, NavidromeRouteTelemetry>()
     private val navidromeScrobbleInFlight = ConcurrentHashMap.newKeySet<String>()
     @Volatile
     private var currentPlaybackMediaId: String? = null
-    private var navidromeScrobbleSongId: String? = null
-    private var navidromeScrobbleStartMs: Long = 0L
-    @Volatile
-    private var navidromeScrobbleSubmitted: Boolean = false
-    private var navidromeScrobbleJob: Job? = null
-
-    /**
-     * The percentage-threshold scrobble timer for the current track.
-     *
-     * Fires [fireResonanceThreshold] once per play. [resonanceCountedStartMs]
-     * is the start time ([listenBrainzStartMs]) of the play it already counted,
-     * so a pause/resume cycle never counts it twice, and the end-of-track,
-     * queue-end and shutdown submits skip it. The outbox cannot dedupe those:
-     * a delivered listen leaves the queue, so a second copy would be sent too.
-     */
-    private var resonanceThresholdJob: Job? = null
-    private var resonanceCountedStartMs: Long = 0L
-
-    /** Whether the play that began at [startMs] was already counted at its threshold. */
-    private fun resonanceAlreadyCounted(startMs: Long): Boolean =
-        startMs > 0L && resonanceCountedStartMs == startMs
 
     /**
      * The gateway connection publishing what's playing to Discord, or null when
@@ -1224,7 +1212,36 @@ class PlaybackService : MediaLibraryService() {
      * model again, over BitChord Connect. See [com.music.bitchord.connect.PcSpeaker].
      */
     private val pcSpeaker by lazy {
-        com.music.bitchord.connect.LanConnect.createSpeaker(localPlayer = { player }, onChanged = { publishWidgetState() })
+        com.music.bitchord.connect.LanConnect.createSpeaker(
+            localPlayer = { player },
+            onChanged = { publishWidgetState() },
+            captureScrobbleHandoff = { mediaId ->
+                scrobbleTracker.exportHandoff(
+                    expectedMediaId = mediaId,
+                    aliasIds = scrobbleAliasIdsFor(mediaId),
+                )?.let { handoff ->
+                    com.music.bitchord.connect.ScrobbleHandoff(
+                        listenedMs = handoff.listenedMs,
+                        startedAtMs = handoff.startedAtMs,
+                        credited = handoff.credited,
+                    )
+                }
+            },
+            onIncomingScrobbleHandoff = { matchIds, handoff ->
+                if (handoff == null || matchIds.isEmpty()) {
+                    scrobbleTracker.clearPendingHandoff()
+                } else {
+                    scrobbleTracker.stageHandoff(
+                        matchIds = matchIds,
+                        handoff = com.music.bitchord.data.scrobbling.ScrobbleHandoffState(
+                            listenedMs = handoff.listenedMs,
+                            startedAtMs = handoff.startedAtMs,
+                            credited = handoff.credited,
+                        ),
+                    )
+                }
+            },
+        )
     }
 
     /** Every remote speaker, as the one the session player reports. */
@@ -1433,31 +1450,24 @@ class PlaybackService : MediaLibraryService() {
 
             val song = exoPlayer.currentMediaItem?.toSong()
             val durationMs = exoPlayer.duration.takeIf { it > 0 }
-            scrobbleManager?.onPlayerStateChanged(isPlaying, song, durationMs)
 
             // The listening record has to be told a pause happened, not merely
             // stop being told about play: its sampler measures the gap between
             // ticks, and an unclosed one across a pause is an afternoon on the
             // lock screen arriving as an afternoon of listening.
             if (!isPlaying) ListeningRecorder.onStopped()
-            if (!isPlaying) resonanceThresholdJob?.cancel()
-            if (!isPlaying) navidromeScrobbleJob?.cancel()
 
-            // ListenBrainz: "now playing" on play/resume too, not just on
-            // transition — a track started from idle or resumed from pause
-            // otherwise stays silent on the site.
-            if (isPlaying && song != null) {
-                if (listenBrainzSong?.videoId != song.videoId || listenBrainzStartMs == 0L) {
-                    listenBrainzSong = song
-                    listenBrainzStartMs = System.currentTimeMillis()
-                    listenBrainzDurationMs = durationMs
-                } else if (listenBrainzDurationMs == null) {
-                    listenBrainzDurationMs = durationMs
-                }
-                submitListenBrainzPlayingNow(song, exoPlayer.currentPosition, durationMs)
-                submitResonancePlayingNow(song, exoPlayer.currentPosition, durationMs)
-                submitNavidromeNowPlaying(song.videoId, durationMs, exoPlayer.currentPosition.coerceAtLeast(0L))
-            }
+            val scrobbleActions = scrobbleTracker.onIsPlayingChanged(
+                isPlaying = isPlaying,
+                song = song,
+                durationMs = durationMs,
+                positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                remoteActive = speakers.active,
+                navidromeSongId = navidromeSongIdFor(song?.videoId),
+                config = currentScrobbleConfig(),
+                aliasIds = scrobbleAliasIdsFor(song?.videoId),
+            )
+            executeScrobbleActions(scrobbleActions)
 
             // Discord: a pause has to clear the presence, not just stop
             // refreshing it. Discord's countdown runs on its own clock from the
@@ -1504,6 +1514,16 @@ class PlaybackService : MediaLibraryService() {
             // pause the listener asked for from one another app imposed, and
             // [Player] does not keep the answer around to be asked later.
             partySync?.onPlayWhenReadyChanged(playWhenReady, reason)
+            if (playWhenReady && !speakers.active) {
+                player?.let { p ->
+                    LanConnect.maybeAutoRouteToSonora(
+                        p.currentMediaItem,
+                        playing = p.playWhenReady && p.playbackState != Player.STATE_ENDED,
+                    )
+                }
+            } else if (!playWhenReady) {
+                LanConnect.cancelPendingAutoRoute()
+            }
         }
 
         /**
@@ -1629,13 +1649,24 @@ class PlaybackService : MediaLibraryService() {
             recoverFrom(error, exoPlayer)
         }
 
+        private var lastObservedPlaybackState: Int = Player.STATE_IDLE
+
         // Nothing follows the last track, so there is no transition to
         // pause on — the queue simply runs out and the timer is spent.
         override fun onPlaybackStateChanged(state: Int) {
+            val previousState = lastObservedPlaybackState
+            lastObservedPlaybackState = state
             if (state == Player.STATE_IDLE) crossfade?.cancelAutoMixVisual()
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
             val exoPlayer = player ?: return
+            if (state == Player.STATE_BUFFERING &&
+                (previousState == Player.STATE_IDLE || previousState == Player.STATE_ENDED) &&
+                exoPlayer.playWhenReady &&
+                !speakers.active
+            ) {
+                LanConnect.maybeAutoRouteToSonora(exoPlayer.currentMediaItem, playing = true)
+            }
             // A stall is the one moment the background copy must get out of
             // the way; a resumed track is when it may continue.
             updateSmartBufferHold(exoPlayer)
@@ -1663,29 +1694,16 @@ class PlaybackService : MediaLibraryService() {
                 PlaybackTracker.onPlaybackFinished(lastPositionSeconds)
                 lastPositionSeconds = 0
                 // The last track finished with nothing after it, so no
-                // transition will ever close it out. Scrobble it now.
-                val lastSong = listenBrainzSong
-                if (lastSong != null && listenBrainzStartMs > 0L) {
-                    val lastStart = listenBrainzStartMs
-                    val lastDuration = listenBrainzDurationMs
-                        ?: exoPlayer.duration.takeIf { it > 0 }
-                    submitListenBrainzFinished(lastSong, lastStart, lastDuration)
-                    if (!resonanceAlreadyCounted(lastStart)) {
-                        submitResonanceFinished(lastSong, lastStart, lastDuration)
-                    }
-                    resonanceThresholdJob?.cancel()
-                }
-                listenBrainzSong = null
-                listenBrainzStartMs = 0L
-                listenBrainzDurationMs = null
-                submitNavidromeFinished(navidromeScrobbleSongId)
+                // transition will ever close it out. Scrobble it now if earned
+                // and reset active state so replaying the same track counts again.
+                val endedActions = scrobbleTracker.onPlaybackEnded(
+                    finalDurationMs = exoPlayer.duration.takeIf { it > 0 },
+                    remoteActive = speakers.active,
+                    config = currentScrobbleConfig(),
+                )
+                executeScrobbleActions(endedActions)
                 endedId?.let(NavidromePlaybackBridge::clearPin)
                 currentPlaybackMediaId?.takeIf { it != endedId }?.let(NavidromePlaybackBridge::clearPin)
-                navidromeScrobbleSongId = null
-                navidromeScrobbleStartMs = 0L
-                navidromeScrobbleSubmitted = false
-                navidromeScrobbleJob?.cancel()
-                navidromeScrobbleJob = null
                 // A missed/empty AutoPlay response can let the last queued
                 // track finish before anything is appended. There will be no
                 // item transition to run the ordinary refill path, so give the
@@ -2113,12 +2131,8 @@ class PlaybackService : MediaLibraryService() {
                         )
                         scope.launch {
                             val p = player ?: return@launch
-                            if (currentPlaybackMediaId == mediaId && p.isPlaying) {
-                                submitNavidromeNowPlaying(
-                                    mediaId,
-                                    p.duration.takeIf { it > 0 },
-                                    p.currentPosition.coerceAtLeast(0L),
-                                )
+                            if (!speakers.active && currentPlaybackMediaId == mediaId && p.isPlaying) {
+                                refreshScrobblingForActiveTrack(p)
                             }
                         }
                         return@Resolver dataSpec.buildUpon()
@@ -2193,6 +2207,208 @@ class PlaybackService : MediaLibraryService() {
                         fallbackUsed = true,
                     ),
                 )
+                return@Resolver dataSpec.buildUpon()
+                    .setUri(Uri.parse(fallback.url))
+                    .setHttpRequestHeaders(fallback.headers)
+                    .build()
+            }
+            // A portable Apple Music catalog track (`bitchord://apple?id=<digits>`),
+            // typically handed off from a paired Sonora session. On-device MusicKit
+            // Android playback is unavailable in this build, so local playback follows
+            // Navidrome > Apple Music (unavailable locally) > YouTube fallback while
+            // preserving queue, seek position (via pinned rendition) and metadata.
+            if (dataSpec.uri.authority == "apple") {
+                val catalogId = dataSpec.uri.getQueryParameter("id")?.trim().orEmpty()
+                val mediaId = appleTrackKey(catalogId)
+                    ?: throw java.io.IOException("Invalid Apple catalog track id")
+                val directYoutube = dataSpec.uri.getQueryParameter(DIRECT_YOUTUBE_PARAMETER) == "1"
+                val fallbackYoutubeId = dataSpec.uri.getQueryParameter(APPLE_FALLBACK_YOUTUBE_PARAM)
+                    ?.trim()
+                    ?.takeIf(::isYoutubeTrackId)
+                    ?: ApplePlaybackBridge.fallbackYoutubeId(mediaId)
+                if (fallbackYoutubeId != null) {
+                    ApplePlaybackBridge.recordFallbackYoutubeId(mediaId, fallbackYoutubeId)
+                }
+                val isrc = dataSpec.uri.getQueryParameter(TRACK_ISRC_PARAM)
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: ApplePlaybackBridge.isrcFor(mediaId)
+                if (isrc != null) {
+                    ApplePlaybackBridge.recordIsrc(mediaId, isrc)
+                }
+                val target = SourceResolver.targetIn(dataSpec.uri)
+                // Reuse the pinned rendition on mid-song seeks so probe flips or
+                // network transitions never switch containers mid-play.
+                if (dataSpec.position > 0L) {
+                    when (val pinned = ApplePlaybackBridge.pinnedRendition(mediaId)) {
+                        is ApplePlaybackBridge.PinnedRendition.Navidrome -> if (!directYoutube) {
+                            val plan = pinned.plan
+                            val sourceLabel = navidromeSourceLabel(plan)
+                            NavidromePlaybackBridge.recordMatch(mediaId, pinned.songId)
+                            NavidromePlaybackBridge.pinNavidrome(mediaId, plan)
+                            NerdStats.onSourceStream(mediaId, navidromeStreamFormat(plan), sourceLabel)
+                            NerdStats.recordSource(mediaId, sourceLabel)
+                            return@Resolver dataSpec.buildUpon()
+                                .setUri(Uri.parse(plan.url))
+                                .setHttpRequestHeaders(emptyMap())
+                                .build()
+                        }
+                        is ApplePlaybackBridge.PinnedRendition.YouTubeFallback -> {
+                            NavidromePlaybackBridge.clearMatch(mediaId)
+                            NerdStats.onSourceStream(mediaId, pinned.format, "YouTube")
+                            NerdStats.recordSource(mediaId, "YouTube")
+                            return@Resolver dataSpec.buildUpon()
+                                .setUri(Uri.parse(pinned.url))
+                                .setHttpRequestHeaders(pinned.headers)
+                                .build()
+                        }
+                        null -> Unit
+                    }
+                }
+                // Clear any stale Navidrome confirmation before resolving fresh so
+                // scrobbling/dedupe never attributes a probe or fallback to Navidrome.
+                NavidromePlaybackBridge.clearMatch(mediaId)
+                if (directYoutube) {
+                    ApplePlaybackBridge.clearPin(mediaId)
+                }
+                // 1. Navidrome > Apple Music > YouTube when Navidrome is online & matches.
+                if (!directYoutube &&
+                    NavidromeConfig.isConfigured() &&
+                    NavidromeConfig.enabled.value &&
+                    NavidromeConfig.preferOwnedOnYouTube.value
+                ) {
+                    val match = NavidromeIndex.match(
+                        title = target.title,
+                        artist = target.artist,
+                        durationSec = target.durationSec,
+                        isrc = isrc,
+                    )
+                    if (match != null) {
+                        val probe = runBlocking(about) { NavidromeProbe.checkNow() }
+                        val probeSummary = NavidromeProbe.formatSummary(probe)
+                        if (probe.state == ProbeState.ONLINE) {
+                            val plan = NavidromeClient.buildStreamPlan(match.track, isMeteredMobileConnection())
+                            if (plan.url.isNotBlank()) {
+                                val sourceLabel = navidromeSourceLabel(plan)
+                                val format = navidromeStreamFormat(plan)
+                                NavidromePlaybackBridge.recordMatch(mediaId, match.track.id)
+                                NavidromePlaybackBridge.pinNavidrome(mediaId, plan)
+                                ApplePlaybackBridge.pinNavidrome(mediaId, plan, match.track.id)
+                                NerdStats.onSourceStream(mediaId, format, sourceLabel)
+                                NerdStats.recordSource(mediaId, sourceLabel)
+                                publishNavidromeTelemetry(
+                                    mediaId,
+                                    NavidromeRouteTelemetry(
+                                        mediaId = mediaId,
+                                        decision = if (match.kind == NavidromeMatchKind.ISRC) {
+                                            "Navidrome (Matched Apple track via ISRC)"
+                                        } else {
+                                            "Navidrome (Matched Apple track)"
+                                        },
+                                        probeSummary = probeSummary,
+                                        streamSummary = plan.detailLabel,
+                                        matchKind = match.kind,
+                                        fallbackUsed = false,
+                                    ),
+                                )
+                                ApplePlaybackBridge.publishTelemetry(
+                                    AppleRouteTelemetry(
+                                        mediaId = mediaId,
+                                        route = "Navidrome (Matched from Apple Music)",
+                                        playbackTarget = "This phone",
+                                        detail = plan.detailLabel,
+                                        fallbackUsed = false,
+                                    ),
+                                )
+                                scope.launch {
+                                    val p = player ?: return@launch
+                                    if (!speakers.active && currentPlaybackMediaId == mediaId && p.isPlaying) {
+                                        refreshScrobblingForActiveTrack(p)
+                                    }
+                                }
+                                return@Resolver dataSpec.buildUpon()
+                                    .setUri(Uri.parse(plan.url))
+                                    .setHttpRequestHeaders(emptyMap())
+                                    .build()
+                            }
+                        }
+                    }
+                }
+                // 2. Local MusicKit Android playback is unavailable in this build ->
+                // 3. Graceful fallback to YouTube Music.
+                NavidromePlaybackBridge.clearMatch(mediaId)
+                val fallback = if (fallbackYoutubeId != null) {
+                    val directUrl = try {
+                        runBlocking(about) {
+                            withTimeout(RESOLVE_TIMEOUT_MS) { StreamResolver.resolve(fallbackYoutubeId) }
+                        }
+                    } catch (e: TimeoutCancellationException) {
+                        TrackLog.w("BitChord", "$mediaId fallbackYoutubeId=$fallbackYoutubeId timed out", about = mediaId)
+                        null
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        TrackLog.w("BitChord", "$mediaId fallbackYoutubeId=$fallbackYoutubeId failed: ${e.message}", about = mediaId)
+                        null
+                    }
+                    if (directUrl != null) {
+                        SourceStream(
+                            url = directUrl,
+                            headers = StreamResolver.mediaHeadersFor(directUrl),
+                        )
+                    } else {
+                        try {
+                            runBlocking(about) {
+                                withTimeout(RESOLVE_TIMEOUT_MS) { SourceResolver.youtubeFallback(target) }
+                            }
+                        } catch (e: TimeoutCancellationException) {
+                            throw java.io.IOException("YouTube fallback timed out for ${target.title}", e)
+                        } ?: throw java.io.IOException(
+                            "Apple Music fallback failed for $fallbackYoutubeId and no YouTube Music match found for ${target.title}",
+                        )
+                    }
+                } else {
+                    try {
+                        runBlocking(about) {
+                            withTimeout(RESOLVE_TIMEOUT_MS) { SourceResolver.youtubeFallback(target) }
+                        }
+                    } catch (e: TimeoutCancellationException) {
+                        throw java.io.IOException("YouTube fallback timed out for ${target.title}", e)
+                    } ?: throw java.io.IOException(
+                        "Apple Music is not playable locally on Aria and no YouTube Music match found for ${target.title}",
+                    )
+                }
+                NavidromePlaybackBridge.pinYouTubeFallback(
+                    mediaId = mediaId,
+                    url = fallback.url,
+                    headers = fallback.headers,
+                    format = fallback.format,
+                    fallbackVideoId = fallbackYoutubeId,
+                )
+                ApplePlaybackBridge.pinYouTubeFallback(
+                    mediaId = mediaId,
+                    url = fallback.url,
+                    headers = fallback.headers,
+                    format = fallback.format,
+                    fallbackVideoId = fallbackYoutubeId,
+                )
+                NerdStats.onSourceStream(mediaId, fallback.format, "YouTube")
+                NerdStats.recordSource(mediaId, "YouTube")
+                ApplePlaybackBridge.publishTelemetry(
+                    AppleRouteTelemetry(
+                        mediaId = mediaId,
+                        route = "YouTube Music (Phone fallback — Navidrome/YouTube only)",
+                        playbackTarget = "This phone",
+                        detail = "Use paired Sonora PC for desktop Apple Music playback",
+                        fallbackUsed = true,
+                    ),
+                )
+                scope.launch {
+                    val p = player ?: return@launch
+                    if (!speakers.active && currentPlaybackMediaId == mediaId && p.isPlaying) {
+                        refreshScrobblingForActiveTrack(p)
+                    }
+                }
                 return@Resolver dataSpec.buildUpon()
                     .setUri(Uri.parse(fallback.url))
                     .setHttpRequestHeaders(fallback.headers)
@@ -2508,12 +2724,8 @@ class PlaybackService : MediaLibraryService() {
                             scope.launch {
                                 if (smartBufferFor == videoId) stopSmartBuffer()
                                 val p = player ?: return@launch
-                                if (currentPlaybackMediaId == videoId && p.isPlaying) {
-                                    submitNavidromeNowPlaying(
-                                        videoId,
-                                        p.duration.takeIf { it > 0 },
-                                        p.currentPosition.coerceAtLeast(0L),
-                                    )
+                                if (!speakers.active && currentPlaybackMediaId == videoId && p.isPlaying) {
+                                    refreshScrobblingForActiveTrack(p)
                                 }
                             }
                             return@Resolver dataSpec.buildUpon()
@@ -2683,6 +2895,7 @@ class PlaybackService : MediaLibraryService() {
                 val resolvedUrl = resolved.uri.toString()
                 val mediaId = mediaIdIn(dataSpec.uri)
                 val skipSmartBuffer = dataSpec.uri.authority == "navidrome" ||
+                    dataSpec.uri.authority == "apple" ||
                     NavidromePlaybackBridge.isNavidromeStreamActive(mediaId)
                 // The resolver seam is the one place where the virtual
                 // playback URI and the stream the player actually opens are
@@ -2746,7 +2959,7 @@ class PlaybackService : MediaLibraryService() {
         // audio as if it belonged to this one.
         fun shouldBypassForNavidrome(dataSpec: DataSpec): Boolean {
             val uri = dataSpec.uri
-            if (uri.authority == "navidrome") return true
+            if (uri.authority == "navidrome" || uri.authority == "apple") return true
             if (uri.authority != "watch") return false
             val videoId = uri.getQueryParameter("v") ?: return false
             if (uri.getQueryParameter(DIRECT_YOUTUBE_PARAMETER) == "1") return false
@@ -3023,7 +3236,11 @@ class PlaybackService : MediaLibraryService() {
         player,
         crossfade,
         onUserIntent = { invalidateQueueUndo(); partySync?.onLocalIntent() },
-        onQueueUndoRouteChanged = { queueUndoRouteRevision++; invalidateQueueUndo() },
+        onQueueUndoRouteChanged = {
+            queueUndoRouteRevision++
+            invalidateQueueUndo()
+            onRemotePlaybackRouteChanged()
+        },
         onManualPlaybackState = { playing -> manuallyPaused = !playing },
         deferPlayToParty = { partySync?.shouldDeferPlay() == true },
         lockedTransport = { playing -> partySync?.onLockedTransport(playing) == true },
@@ -3942,6 +4159,7 @@ class PlaybackService : MediaLibraryService() {
             previousEnded = false,
             reason = Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED,
             alreadyAudible = true,
+            preserveActivePlay = true,
         )
     }
 
@@ -5432,6 +5650,7 @@ class PlaybackService : MediaLibraryService() {
         previousEnded: Boolean,
         reason: Int,
         alreadyAudible: Boolean = false,
+        preserveActivePlay: Boolean = false,
     ) {
         val exoPlayer = player ?: return
         // Another song: Karaoke goes off, and [syncKaraoke] below takes the cut out.
@@ -5450,8 +5669,15 @@ class PlaybackService : MediaLibraryService() {
             spare?.currentMediaItem?.mediaId != previousMediaId
         ) {
             NavidromePlaybackBridge.clearPin(previousMediaId)
+            ApplePlaybackBridge.clearPin(previousMediaId)
+            if (isAppleTrackId(previousMediaId)) {
+                NavidromePlaybackBridge.clearMatch(previousMediaId)
+            }
         }
         currentPlaybackMediaId = mediaItem?.mediaId
+        if (ApplePlaybackBridge.telemetry.value?.mediaId != mediaItem?.mediaId) {
+            ApplePlaybackBridge.clearTelemetry()
+        }
         val existingNavidromeTelemetry = mediaItem?.mediaId?.let { navidromeTelemetryByMediaId[it] }
         if (existingNavidromeTelemetry != null) {
             NavidromeTelemetry.publish(existingNavidromeTelemetry)
@@ -5463,6 +5689,10 @@ class PlaybackService : MediaLibraryService() {
         // URI, so a size measured for the last track isn't kept past it.
         measuredBitrateCache.clear()
         AudioOutputStatus.onTrackTransition()
+        LanConnect.maybeAutoRouteToSonora(
+            mediaItem,
+            playing = !speakers.active && exoPlayer.playWhenReady && exoPlayer.playbackState != Player.STATE_ENDED,
+        )
         // The entry this track is read from now counts as played — the only
         // kind the Cached songs folder lists. See [AudioCache.Origin].
         mediaItem?.let { AudioCache.notePlayed(it.toSong(), it.localConfiguration?.uri) }
@@ -5580,8 +5810,6 @@ class PlaybackService : MediaLibraryService() {
         PlaybackTracker.onTrackChanged(lastPositionSeconds)
         lastPositionSeconds = 0
 
-        // Scrobbling: stop old song, start new song
-        scrobbleManager?.onSongStop()
         // And the local record, which needs the transition even when the track
         // id doesn't change: repeat-one plays the same song again, and without
         // this the second play through is a continuation of the first and is
@@ -5589,41 +5817,20 @@ class PlaybackService : MediaLibraryService() {
         ListeningRecorder.onStopped()
         val newSong = mediaItem?.toSong()
         val durationMs = exoPlayer.duration.takeIf { it > 0 }
-        if (exoPlayer.isPlaying) {
-            scrobbleManager?.onSongStart(newSong, durationMs)
-        }
-
-        // ListenBrainz: submit finished for old song, playing_now for new song.
-        // The finished listen only counts when the track actually ended —
-        // an auto-advance, a repeat, or a crossfade at the very end. A
-        // manual skip (SEEK) means the song wasn't listened to, so it must
-        // not be scrobbled.
         val ended = previousEnded
-        val prevSong = listenBrainzSong
-        val prevStart = listenBrainzStartMs
-        if (prevSong != null && ended && prevStart > 0L) {
-            submitListenBrainzFinished(prevSong, prevStart, listenBrainzDurationMs)
-            if (!resonanceAlreadyCounted(prevStart)) {
-                submitResonanceFinished(prevSong, prevStart, listenBrainzDurationMs)
-            }
-        }
-        listenBrainzSong = newSong
-        listenBrainzStartMs = if (exoPlayer.isPlaying) System.currentTimeMillis() else 0L
-        listenBrainzDurationMs = durationMs
-        resonanceThresholdJob?.cancel()
-        if (ended) {
-            submitNavidromeFinished(navidromeScrobbleSongId)
-        }
-        navidromeScrobbleJob?.cancel()
-        navidromeScrobbleJob = null
-        navidromeScrobbleSongId = null
-        navidromeScrobbleStartMs = 0L
-        navidromeScrobbleSubmitted = false
-        if (newSong != null && exoPlayer.isPlaying) {
-            submitListenBrainzPlayingNow(newSong, 0L, durationMs)
-            submitResonancePlayingNow(newSong, 0L, durationMs)
-            submitNavidromeNowPlaying(newSong.videoId, durationMs, 0L)
-        }
+        val transitionActions = scrobbleTracker.onTrackChanged(
+            song = newSong,
+            durationMs = durationMs,
+            isPlaying = exoPlayer.isPlaying,
+            positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+            previousEnded = ended,
+            remoteActive = speakers.active,
+            navidromeSongId = navidromeSongIdFor(newSong?.videoId),
+            config = currentScrobbleConfig(),
+            preserveActivePlay = preserveActivePlay,
+            aliasIds = scrobbleAliasIdsFor(newSong?.videoId),
+        )
+        executeScrobbleActions(transitionActions)
 
         // The renderer is still configured for the track that just ended at
         // this point. Clear its measurements before Discord takes its snapshot
@@ -5783,7 +5990,10 @@ class PlaybackService : MediaLibraryService() {
         when (uri.scheme) {
             "file", "content", "smb" -> return
         }
-        if (uri.authority == "navidrome" || NavidromePlaybackBridge.isNavidromeStreamActive(mediaId)) return
+        if (uri.authority == "navidrome" ||
+            uri.authority == "apple" ||
+            NavidromePlaybackBridge.isNavidromeStreamActive(mediaId)
+        ) return
         if (Downloads.verifiedSavedUri(mediaId) != null) return
         // A whole copy already in the playback cache is served from disk today;
         // there is nothing left for this to add.
@@ -5825,7 +6035,10 @@ class PlaybackService : MediaLibraryService() {
                 manifestTracked += mediaId
                 return@launch
             }
-            if (uri.authority == "navidrome" || NavidromePlaybackBridge.isNavidromeStreamActive(mediaId)) {
+            if (uri.authority == "navidrome" ||
+                uri.authority == "apple" ||
+                NavidromePlaybackBridge.isNavidromeStreamActive(mediaId)
+            ) {
                 return@launch
             }
             val file = SmartTrackBuffer.download(mediaId, uriText, stream)
@@ -5841,7 +6054,10 @@ class PlaybackService : MediaLibraryService() {
      * rather than a second resolution that could land on another rendition.
      */
     private suspend fun smartBufferStream(mediaId: String, uri: Uri): SmartTrackBuffer.Stream? {
-        if (uri.authority == "navidrome" || NavidromePlaybackBridge.isNavidromeStreamActive(mediaId)) {
+        if (uri.authority == "navidrome" ||
+            uri.authority == "apple" ||
+            NavidromePlaybackBridge.isNavidromeStreamActive(mediaId)
+        ) {
             return null
         }
         // The resolver seam recorded the exact stream the player is reading
@@ -6219,6 +6435,10 @@ class PlaybackService : MediaLibraryService() {
         if (uri?.authority == "navidrome") {
             NavidromePlaybackBridge.clearPin(mediaId)
         }
+        if (uri?.authority == "apple") {
+            ApplePlaybackBridge.clearPin(mediaId)
+            NavidromePlaybackBridge.clearMatch(mediaId)
+        }
         // Read now, not after the delay: it describes the failure, and the
         // connection may be back by then.
         val networkFault = isNetworkFault(error)
@@ -6308,11 +6528,15 @@ class PlaybackService : MediaLibraryService() {
         val mediaId = item.mediaId
 
         val wasNavidrome = playbackUri.authority == "navidrome" ||
+            ApplePlaybackBridge.isNavidromeResolved(mediaId) ||
             NavidromePlaybackBridge.isConfirmedNavidromeStream(mediaId) ||
             (videoId != null && NavidromePlaybackBridge.isConfirmedNavidromeStream(videoId))
         QualityUpgrade.forget(mediaId)
         QualityUpgrade.refuseUpgrades(mediaId)
         NavidromePlaybackBridge.clearMatch(mediaId)
+        if (playbackUri.authority == "apple") {
+            ApplePlaybackBridge.clearPin(mediaId)
+        }
         val telemetryId = videoId ?: mediaId
         if (videoId != null) {
             StreamChoice.refuseSubstitutes(videoId)
@@ -8038,9 +8262,18 @@ class PlaybackService : MediaLibraryService() {
             if (!name.isNullOrBlank()) return name
         }
 
-        // 5. Virtual bitchord://navidrome?... or bitchord://source?s=... playback URI
+        // 5. Virtual bitchord://navidrome?..., bitchord://apple?... or bitchord://source?s=... playback URI
         if (uri?.authority == "navidrome") {
             return if (NavidromePlaybackBridge.isConfirmedNavidromeStream(id)) "Navidrome" else "YouTube"
+        }
+        if (uri?.authority == "apple") {
+            return if (ApplePlaybackBridge.isNavidromeResolved(id) ||
+                NavidromePlaybackBridge.isConfirmedNavidromeStream(id)
+            ) {
+                "Navidrome"
+            } else {
+                "YouTube"
+            }
         }
         if (uri?.authority == "source") {
             val configId = uri.getQueryParameter("s")
@@ -8791,7 +9024,11 @@ class PlaybackService : MediaLibraryService() {
         // A track picked from an addon is that addon's or nothing, an upgrade
         // was auditioned before it was swapped in, and a revert is YouTube's
         // own audio — none of them is a substitute to measure.
-        if (uri.scheme != "bitchord" || uri.authority == "source" || uri.authority == "navidrome") return
+        if (uri.scheme != "bitchord" ||
+            uri.authority == "source" ||
+            uri.authority == "navidrome" ||
+            uri.authority == "apple"
+        ) return
         if (QualityUpgrade.cacheTag(uri) != null) return
         val key = uri.toString()
         if (key == lengthCheckedUri) return
@@ -9804,8 +10041,8 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun observeScrobbling() {
-        // Keep the manager alive while its timing settings change, so updating
-        // a preference does not cancel the current track's scrobble timer.
+        // Keep Last.fm credentials configured and re-evaluate active timers
+        // whenever scrobbling preferences change without resetting elapsed time.
         scope.launch {
             // Explicit <Any, _>: these flows have mixed element types, and letting
             // the reified vararg combine() infer T lands on an intersection type.
@@ -9843,37 +10080,38 @@ class PlaybackService : MediaLibraryService() {
                     snapshot.apiKey.isNotBlank() &&
                     snapshot.secret.isNotBlank()
 
-                if (!shouldEnable) {
-                    scrobbleManager?.destroy()
-                    scrobbleManager = null
-                    return@collectLatest
+                if (shouldEnable) {
+                    LastFM.configure(
+                        endpoint = snapshot.endpoint.ifBlank { LastFM.DEFAULT_API_ENDPOINT },
+                        apiKey = snapshot.apiKey,
+                        secret = snapshot.secret,
+                        sessionKey = snapshot.sessionKey,
+                    )
                 }
-
-                LastFM.configure(
-                    endpoint = snapshot.endpoint.ifBlank { LastFM.DEFAULT_API_ENDPOINT },
-                    apiKey = snapshot.apiKey,
-                    secret = snapshot.secret,
-                    sessionKey = snapshot.sessionKey,
-                )
-                val manager = scrobbleManager ?: ScrobbleManager(scope).also {
-                    scrobbleManager = it
-                }
-                manager.minSongDuration = snapshot.minDuration
-                manager.scrobbleDelayPercent = snapshot.delayPercent
-                manager.scrobbleDelaySeconds = snapshot.delaySeconds
-                manager.useNowPlaying = snapshot.nowPlaying
-                manager.usePrimaryArtistOnly = snapshot.primaryArtistOnly
 
                 player?.let { exoPlayer ->
-                    if (exoPlayer.isPlaying) {
-                        manager.onPlayerStateChanged(
-                            isPlaying = true,
-                            song = exoPlayer.currentMediaItem?.toSong(),
-                            durationMs = exoPlayer.duration.takeIf { it > 0 },
-                        )
+                    if (!speakers.active && exoPlayer.isPlaying) {
+                        refreshScrobblingForActiveTrack(exoPlayer)
                     }
                 }
             }
+        }
+        scope.launch {
+            combine(
+                AppSettings.listenBrainzEnabled,
+                AppSettings.resonanceEnabled,
+                AppSettings.resonanceThresholdPercent,
+                NavidromeConfig.serverForwardsLastFm,
+                NavidromeConfig.serverForwardsListenBrainz,
+            ) { _, _, _, _, _ -> Unit }
+                .drop(1)
+                .collect {
+                    player?.let { exoPlayer ->
+                        if (!speakers.active && exoPlayer.isPlaying) {
+                            refreshScrobblingForActiveTrack(exoPlayer)
+                        }
+                    }
+                }
         }
     }
 
@@ -10093,23 +10331,161 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
+    private fun onRemotePlaybackRouteChanged() {
+        val remoteActive = speakers.active
+        scrobbleTracker.onRemoteOwnershipChanged(remoteActive)
+        if (remoteActive) {
+            scrobbleTickJob?.cancel()
+            scrobbleTickJob = null
+        }
+    }
+
+    private fun isLastFmScrobbling(): Boolean =
+        AppSettings.scrobblingAvailable &&
+            AppSettings.lastfmEnabled.value &&
+            AppSettings.lastfmScrobbleEnabled.value &&
+            AppSettings.lastfmSessionKey.value.isNotBlank() &&
+            AppSettings.lastfmApiKey.value.isNotBlank() &&
+            AppSettings.lastfmSecret.value.isNotBlank()
+
+    private fun isListenBrainzScrobbling(): Boolean =
+        AppSettings.scrobblingAvailable &&
+            AppSettings.listenBrainzEnabled.value &&
+            AppSettings.listenBrainzToken.value.isNotBlank()
+
+    private fun currentScrobbleConfig(): ScrobbleConfig =
+        ScrobbleConfig(
+            scrobblingAvailable = AppSettings.scrobblingAvailable,
+            lastFmEnabled = isLastFmScrobbling(),
+            lastFmNowPlaying = AppSettings.lastfmNowPlaying.value,
+            lastFmMinDurationSec = AppSettings.scrobbleMinDuration.value,
+            lastFmDelayPercent = AppSettings.scrobbleDelayPercent.value,
+            lastFmDelaySeconds = AppSettings.scrobbleDelaySeconds.value,
+            listenBrainzEnabled = isListenBrainzScrobbling(),
+            resonanceEnabled = isResonanceScrobbling(),
+            resonanceThresholdPercent = AppSettings.resonanceThresholdPercent.value,
+            navidromeEnabled = NavidromeConfig.isConfigured() && NavidromeConfig.enabled.value,
+            navidromeOnline = NavidromeProbe.status.value.state == ProbeState.ONLINE,
+            navidromeServerScrobblesExternally = false,
+            navidromeServerForwardsLastFm = NavidromeConfig.serverForwardsLastFm.value,
+            navidromeServerForwardsListenBrainz = NavidromeConfig.serverForwardsListenBrainz.value,
+        )
+
+    private fun scrobbleAliasIdsFor(mediaId: String?): Set<String> {
+        if (mediaId.isNullOrBlank()) return emptySet()
+        return buildSet {
+            add(mediaId)
+            NavidromePlaybackBridge.matchedSongId(mediaId)?.let(NavidromeIndex::trackKey)?.let(::add)
+            NavidromePlaybackBridge.fallbackYoutubeId(mediaId)?.let(::add)
+            com.music.bitchord.data.apple.ApplePlaybackBridge.fallbackYoutubeId(mediaId)?.let(::add)
+        }
+    }
+
+    private fun refreshScrobblingForActiveTrack(exoPlayer: ExoPlayer) {
+        val mediaId = exoPlayer.currentMediaItem?.mediaId
+        val actions = scrobbleTracker.onTick(
+            durationMs = exoPlayer.duration.takeIf { it > 0 },
+            remoteActive = speakers.active,
+            navidromeSongId = navidromeSongIdFor(mediaId),
+            config = currentScrobbleConfig(),
+        )
+        executeScrobbleActions(actions)
+    }
+
+    private fun executeScrobbleActions(
+        actions: ScrobbleActions,
+        teardownScope: CoroutineScope? = null,
+    ) {
+        val targetScope = teardownScope ?: scope
+        val nowSong = actions.nowPlayingSong
+        if (teardownScope == null && nowSong != null) {
+            if (actions.nowPlayingLastFm) {
+                submitLastFmNowPlaying(nowSong, actions.nowPlayingDurationMs)
+            }
+            if (actions.nowPlayingListenBrainz) {
+                submitListenBrainzPlayingNow(nowSong, actions.nowPlayingPositionMs, actions.nowPlayingDurationMs)
+            }
+            if (actions.nowPlayingResonance) {
+                submitResonancePlayingNow(nowSong, actions.nowPlayingPositionMs, actions.nowPlayingDurationMs)
+            }
+        }
+        if (teardownScope == null && actions.nowPlayingNavidromeSongId != null) {
+            submitNavidromeNowPlaying(actions.nowPlayingNavidromeSongId)
+        }
+        actions.submitLastFm?.let { submitLastFmFinished(it, targetScope) }
+        actions.submitListenBrainz?.let { submitListenBrainzFinished(it, targetScope) }
+        actions.submitResonance?.let { submitResonanceFinished(it, targetScope) }
+        actions.submitNavidrome?.let { submitNavidromeFinished(it, targetScope) }
+
+        if (teardownScope != null) return
+        scrobbleTickJob?.cancel()
+        scrobbleTickJob = null
+        val delayMs = actions.nextCheckDelayMs ?: return
+        scrobbleTickJob = scope.launch {
+            delay(delayMs)
+            val p = player ?: return@launch
+            if (speakers.active || !p.isPlaying) return@launch
+            refreshScrobblingForActiveTrack(p)
+        }
+    }
+
+    private fun submitLastFmFinished(submission: ScrobbleSubmission, targetScope: CoroutineScope) {
+        if (!isLastFmScrobbling()) return
+        val artist = if (AppSettings.lastfmPrimaryArtistOnly.value) {
+            submission.song.artist.primaryArtist()
+        } else {
+            submission.song.artist
+        }
+        val durationSeconds = submission.durationMs?.takeIf { it > 0L }?.div(1000L)?.toInt()
+        val timestampSeconds = submission.startedWallMs / 1000L
+        targetScope.launch {
+            runCatching {
+                ScrobbleRetry.submitLastFm(
+                    artist = artist,
+                    track = submission.song.title,
+                    album = submission.song.albumName,
+                    durationSeconds = durationSeconds,
+                    timestampSeconds = timestampSeconds,
+                )
+            }.onFailure { throwable ->
+                if (throwable is CancellationException) throw throwable
+                Log.e("Scrobble", "Failed to queue Last.fm scrobble: ${submission.song.title}", throwable)
+            }
+        }
+    }
+
+    private fun submitLastFmNowPlaying(song: Song, durationMs: Long?) {
+        if (!isLastFmScrobbling() || !AppSettings.lastfmNowPlaying.value) return
+        val artist = if (AppSettings.lastfmPrimaryArtistOnly.value) song.artist.primaryArtist() else song.artist
+        val durationSeconds = durationMs?.takeIf { it > 0L }?.div(1000L)?.toInt()
+        scope.launch {
+            LastFM
+                .updateNowPlaying(
+                    artist = artist,
+                    track = song.title,
+                    album = song.albumName,
+                    duration = durationSeconds,
+                ).onFailure { throwable ->
+                    if (throwable is CancellationException) throw throwable
+                    Log.e("Scrobble", "Failed to update Last.fm now playing: ${song.title}", throwable)
+                }
+        }
+    }
+
     /**
      * Submits a finished ListenBrainz listen, but only if the service is
      * actually scrobbling — the settings are read at call time so the helper
      * stays a no-op whenever ListenBrainz is switched off.
      */
-    private fun submitListenBrainzFinished(song: Song, startMs: Long, durationMs: Long?) {
-        val lbEnabled = AppSettings.scrobblingAvailable && AppSettings.listenBrainzEnabled.value
-        val lbToken = AppSettings.listenBrainzToken.value
-        if (!lbEnabled || lbToken.isBlank()) return
-        val endMs = System.currentTimeMillis()
-        scope.launch {
+    private fun submitListenBrainzFinished(submission: ScrobbleSubmission, targetScope: CoroutineScope) {
+        if (!isListenBrainzScrobbling()) return
+        targetScope.launch {
             // Queued first, sent second: the listen survives the process now.
             ScrobbleRetry.submitListenBrainz(
-                song = song,
-                startMs = startMs,
-                endMs = endMs,
-                durationMs = durationMs,
+                song = submission.song,
+                startMs = submission.startedWallMs,
+                endMs = submission.endedWallMs,
+                durationMs = submission.durationMs,
                 primaryArtistOnly = AppSettings.listenBrainzPrimaryArtistOnly.value,
             )
         }
@@ -10117,9 +10493,8 @@ class PlaybackService : MediaLibraryService() {
 
     /** Sends a ListenBrainz "now playing" update for the current track. */
     private fun submitListenBrainzPlayingNow(song: Song, positionMs: Long, durationMs: Long?) {
-        val lbEnabled = AppSettings.scrobblingAvailable && AppSettings.listenBrainzEnabled.value
+        if (!isListenBrainzScrobbling()) return
         val lbToken = AppSettings.listenBrainzToken.value
-        if (!lbEnabled || lbToken.isBlank()) return
         scope.launch {
             ListenBrainzManager.submitPlayingNow(lbToken, song, positionMs, durationMs, AppSettings.listenBrainzPrimaryArtistOnly.value)
         }
@@ -10131,16 +10506,15 @@ class PlaybackService : MediaLibraryService() {
      * time so the helper stays a no-op whenever Resonance is switched off or
      * its server, username or API key is missing.
      */
-    private fun submitResonanceFinished(song: Song, startMs: Long, durationMs: Long?) {
+    private fun submitResonanceFinished(submission: ScrobbleSubmission, targetScope: CoroutineScope) {
         if (!isResonanceScrobbling()) return
-        val endMs = System.currentTimeMillis()
-        scope.launch {
+        targetScope.launch {
             // Queued first, sent second: the listen survives the process now.
             ScrobbleRetry.submitResonance(
-                song = song,
-                startMs = startMs,
-                endMs = endMs,
-                durationMs = durationMs,
+                song = submission.song,
+                startMs = submission.startedWallMs,
+                endMs = submission.endedWallMs,
+                durationMs = submission.durationMs,
                 primaryArtistOnly = AppSettings.resonancePrimaryArtistOnly.value,
             )
         }
@@ -10163,66 +10537,6 @@ class PlaybackService : MediaLibraryService() {
                 AppSettings.resonancePrimaryArtistOnly.value,
             )
         }
-        scheduleResonanceThreshold(song, positionMs, durationMs)
-    }
-
-    /**
-     * Arms the percentage-threshold scrobble: once [AppSettings.resonanceThresholdPercent]
-     * of the track has actually sounded, the play counts even if the track is
-     * skipped before its end. The natural-end submit stays as the backstop —
-     * the queue dedupes the two, since both carry the play's start time.
-     */
-    private fun scheduleResonanceThreshold(song: Song, positionMs: Long, durationMs: Long?) {
-        if (!isResonanceScrobbling()) return
-        if (resonanceAlreadyCounted(listenBrainzStartMs)) return
-        resonanceThresholdJob?.cancel()
-        val thresholdMs =
-            ResonanceManager.thresholdMs(
-                durationMs ?: 0L,
-                AppSettings.resonanceThresholdPercent.value,
-            )
-        if (thresholdMs < 0) {
-            // Duration not known yet (the stream is still resolving): look
-            // again shortly rather than giving up on the threshold for this
-            // track. Any track change cancels this retry outright.
-            resonanceThresholdJob =
-                scope.launch {
-                    delay(RESONANCE_THRESHOLD_RETRY_MS)
-                    val current = player?.currentMediaItem?.toSong() ?: return@launch
-                    if (current.videoId != song.videoId) return@launch
-                    scheduleResonanceThreshold(
-                        current,
-                        player?.currentPosition ?: 0L,
-                        player?.duration?.takeIf { it > 0 },
-                    )
-                }
-            return
-        }
-        val remaining = thresholdMs - positionMs.coerceAtLeast(0L)
-        if (remaining <= 0) {
-            fireResonanceThreshold(song)
-            return
-        }
-        resonanceThresholdJob =
-            scope.launch {
-                delay(remaining)
-                // A pause means the position never advanced, so re-check
-                // rather than firing on wall-clock time.
-                val current = player?.currentMediaItem?.toSong()
-                val pos = player?.currentPosition ?: 0L
-                if (current?.videoId == song.videoId && pos >= thresholdMs) {
-                    fireResonanceThreshold(song)
-                } else if (current?.videoId == song.videoId) {
-                    scheduleResonanceThreshold(song, pos, player?.duration?.takeIf { it > 0 })
-                }
-            }
-    }
-
-    private fun fireResonanceThreshold(song: Song) {
-        val startMs = listenBrainzStartMs
-        if (startMs <= 0L || resonanceAlreadyCounted(startMs)) return
-        resonanceCountedStartMs = startMs
-        submitResonanceFinished(song, startMs, listenBrainzDurationMs)
     }
 
     private fun isResonanceScrobbling(): Boolean =
@@ -10270,85 +10584,37 @@ class PlaybackService : MediaLibraryService() {
         return NavidromeIndex.songIdFromKey(mediaId) ?: NavidromePlaybackBridge.matchedSongId(mediaId)
     }
 
-    private fun submitNavidromeNowPlaying(mediaId: String?, durationMs: Long?, positionMs: Long) {
+    private fun submitNavidromeNowPlaying(songId: String) {
         if (!NavidromeConfig.isConfigured() || !NavidromeConfig.enabled.value) return
         if (NavidromeProbe.status.value.state != ProbeState.ONLINE) return
-        val songId = navidromeSongIdFor(mediaId) ?: return
-        if (navidromeScrobbleSongId != songId || navidromeScrobbleStartMs == 0L) {
-            navidromeScrobbleSongId = songId
-            navidromeScrobbleStartMs = System.currentTimeMillis()
-            navidromeScrobbleSubmitted = false
-            scope.launch { NavidromeClient.scrobble(songId, submission = false) }
-        }
-        scheduleNavidromeScrobbleThreshold(mediaId, songId, positionMs, durationMs)
+        scope.launch { NavidromeClient.scrobble(songId, submission = false) }
     }
 
-    private fun scheduleNavidromeScrobbleThreshold(
-        mediaId: String?,
-        songId: String,
-        positionMs: Long,
-        durationMs: Long?,
-    ) {
-        if (navidromeScrobbleSubmitted || mediaId == null) return
-        navidromeScrobbleJob?.cancel()
-        if (durationMs == null || durationMs <= 0L) {
-            navidromeScrobbleJob = scope.launch {
-                delay(RESONANCE_THRESHOLD_RETRY_MS)
-                val p = player ?: return@launch
-                if (currentPlaybackMediaId == mediaId && p.isPlaying) {
-                    scheduleNavidromeScrobbleThreshold(
-                        mediaId = mediaId,
-                        songId = songId,
-                        positionMs = p.currentPosition.coerceAtLeast(0L),
-                        durationMs = p.duration.takeIf { it > 0 },
-                    )
-                }
-            }
-            return
-        }
-        if (durationMs < 30_000L) return
-        val thresholdMs = minOf(durationMs / 2L, 240_000L)
-        val remaining = thresholdMs - positionMs.coerceAtLeast(0L)
-        if (remaining <= 0L) {
-            submitNavidromeFinished(songId)
-            return
-        }
-        navidromeScrobbleJob = scope.launch {
-            delay(remaining)
-            val p = player ?: return@launch
-            val pos = p.currentPosition.coerceAtLeast(0L)
-            if (currentPlaybackMediaId == mediaId && p.isPlaying && pos >= thresholdMs) {
-                submitNavidromeFinished(songId)
-            } else if (currentPlaybackMediaId == mediaId && p.isPlaying) {
-                scheduleNavidromeScrobbleThreshold(mediaId, songId, pos, p.duration.takeIf { it > 0 })
-            }
-        }
-    }
-
-    private fun submitNavidromeFinished(songId: String?) {
-        val id = songId ?: return
-        val isCurrentPlay = navidromeScrobbleSongId == id
-        val playStartMs = if (isCurrentPlay) navidromeScrobbleStartMs else 0L
-        if (isCurrentPlay && navidromeScrobbleSubmitted) return
-        val key = "$id:$playStartMs"
+    private fun submitNavidromeFinished(submission: ScrobbleSubmission, targetScope: CoroutineScope) {
+        val id = submission.navidromeSongId ?: return
+        val key = "$id:${submission.playId}:${submission.startedWallMs}"
         if (!navidromeScrobbleInFlight.add(key)) return
-        if (!NavidromeConfig.isConfigured() || !NavidromeConfig.enabled.value ||
-            NavidromeProbe.status.value.state != ProbeState.ONLINE
-        ) {
+        val configAtSubmit = currentScrobbleConfig()
+        if (!configAtSubmit.navidromeEnabled || !configAtSubmit.navidromeOnline) {
             navidromeScrobbleInFlight.remove(key)
+            val fallback = scrobbleTracker.onNavidromeSubmitResult(submission, succeeded = false, config = configAtSubmit)
+            executeScrobbleActions(fallback, teardownScope = targetScope)
             return
         }
-        navidromeScrobbleJob?.cancel()
-        navidromeScrobbleJob = null
-        scope.launch {
+        targetScope.launch {
             try {
-                val result = NavidromeClient.scrobble(id, submission = true)
+                val result = NavidromeClient.scrobble(id, submission = true, timeMs = submission.startedWallMs)
                 if (result.isSuccess) {
-                    if (navidromeScrobbleSongId == id && navidromeScrobbleStartMs == playStartMs) {
-                        navidromeScrobbleSubmitted = true
-                    }
+                    scrobbleTracker.onNavidromeSubmitResult(submission, succeeded = true, config = configAtSubmit)
                 } else {
                     TrackLog.w("Navidrome", "scrobble submit failed for $id: ${result.exceptionOrNull()?.message}")
+                    val fallback = scrobbleTracker.onNavidromeSubmitResult(
+                        submission,
+                        succeeded = false,
+                        config = currentScrobbleConfig(),
+                    )
+                    fallback.submitLastFm?.let { submitLastFmFinished(it, targetScope) }
+                    fallback.submitListenBrainz?.let { submitListenBrainzFinished(it, targetScope) }
                 }
             } finally {
                 navidromeScrobbleInFlight.remove(key)
@@ -10425,6 +10691,7 @@ class PlaybackService : MediaLibraryService() {
         invalidateQueueUndo()
         queueUndoRestoreBatch = null
         queueUndoMutationSettled = null
+        val remoteSpeakerActiveAtDestroy = speakers.active
         WearBridge.attachStreams(null)
         WearBridge.releaseSpeaker()
         com.music.bitchord.connect.LanConnect.releaseSpeaker()
@@ -10456,75 +10723,33 @@ class PlaybackService : MediaLibraryService() {
         smartBufferJob = null
         smartBufferFor = null
         smartBufferUri = null
-        navidromeScrobbleJob?.cancel()
-        navidromeScrobbleJob = null
+        scrobbleTickJob?.cancel()
+        scrobbleTickJob = null
+        val destroyScrobbleActions = scrobbleTracker.onServiceDestroy(
+            finalDurationMs = player?.duration?.takeIf { it > 0 },
+            remoteActive = remoteSpeakerActiveAtDestroy,
+            config = currentScrobbleConfig(),
+        )
         navidromeScrobbleInFlight.clear()
         navidromeTelemetryByMediaId.clear()
         NavidromePlaybackBridge.clearAll()
         NavidromeTelemetry.clear()
+        ApplePlaybackBridge.clearAll()
         trackAnalyzer.release()
         loudnessRetryJob?.cancel()
         // The YouTube Music history entry for whatever was playing, closed out
-        // on the same terms as the ListenBrainz submit below: a swipe-away never
+        // on the same terms as the scrobble flush below: a swipe-away never
         // fires STATE_ENDED, and the tracker's own scope outlives this service,
         // so the ping still goes out after the service scope is cancelled.
         PlaybackTracker.onPlaybackFinished(
             player?.currentPosition?.div(1000) ?: lastPositionSeconds,
         )
-        // Also the last chance to close out the track that was playing — a
-        // swipe-away or stop never fires STATE_ENDED, so the session would
-        // otherwise end with an un-scrobbled song. This must not ride on the
-        // service scope: it is cancelled a few lines down, and the request
-        // should still reach ListenBrainz.
-        val lastSong = listenBrainzSong
-        if (lastSong != null && listenBrainzStartMs > 0L) {
-            val lbEnabled =
-                AppSettings.scrobblingAvailable && AppSettings.listenBrainzEnabled.value
-            val lbToken = AppSettings.listenBrainzToken.value
-            if (lbEnabled && lbToken.isNotBlank()) {
-                val lastStart = listenBrainzStartMs
-                val lastDuration = player?.duration?.takeIf { it > 0 }
-                CoroutineScope(Dispatchers.IO).launch {
-                    ScrobbleRetry.submitListenBrainz(
-                        song = lastSong,
-                        startMs = lastStart,
-                        endMs = System.currentTimeMillis(),
-                        durationMs = lastDuration,
-                        primaryArtistOnly = AppSettings.listenBrainzPrimaryArtistOnly.value,
-                    )
-                }
-            }
-            if (AppSettings.scrobblingAvailable && AppSettings.resonanceEnabled.value &&
-                ResonanceManager.isConfigured(
-                    AppSettings.resonanceServer.value,
-                    AppSettings.resonanceUsername.value,
-                    AppSettings.resonanceApiKey.value,
-                ) &&
-                !resonanceAlreadyCounted(listenBrainzStartMs) &&
-                (player?.currentPosition ?: 0L) >= ResonanceManager.thresholdMs(
-                    player?.duration?.takeIf { it > 0 } ?: 0L,
-                    AppSettings.resonanceThresholdPercent.value,
-                )
-            ) {
-                // Only a play that reached its threshold counts, as everywhere
-                // else; one already counted there is not sent a second time.
-                val lastStart = listenBrainzStartMs
-                val lastDuration = player?.duration?.takeIf { it > 0 }
-                CoroutineScope(Dispatchers.IO).launch {
-                    ScrobbleRetry.submitResonance(
-                        song = lastSong,
-                        startMs = lastStart,
-                        endMs = System.currentTimeMillis(),
-                        durationMs = lastDuration,
-                        primaryArtistOnly = AppSettings.resonancePrimaryArtistOnly.value,
-                    )
-                }
-            }
+        // Last chance to flush any already-earned scrobble on service teardown
+        // using an independent IO scope since `scope` is cancelled below.
+        // Unearned plays and remote-mirrored sessions are skipped by the tracker.
+        if (destroyScrobbleActions.hasAnyWork) {
+            executeScrobbleActions(destroyScrobbleActions, teardownScope = CoroutineScope(Dispatchers.IO))
         }
-        scrobbleManager?.destroy()
-        scrobbleManager = null
-        resonanceThresholdJob?.cancel()
-        resonanceThresholdJob = null
         // Last chance to get the current track's minutes onto disk: the scope is
         // cancelled a few lines down and the sampler goes with it.
         ListeningRecorder.onStopped()

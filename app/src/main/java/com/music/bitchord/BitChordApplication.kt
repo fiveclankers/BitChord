@@ -216,6 +216,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         NavidromeConfig.init(this)
         NavidromeIndex.init(this)
         NavidromeProbe.init(this)
+        com.music.bitchord.data.apple.AppleMusicConfig.init(this)
         // The offscreen WebView that mints a Spotify access token from the
         // listener's own session cookie needs a Context, and nothing in the
         // suspend call chain that reaches it (a track's canvas lookup) has

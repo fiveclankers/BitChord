@@ -42,6 +42,37 @@ internal fun ConnectTrack.matches(other: ConnectTrack): Boolean =
     id == other.id || fallbackYoutubeId == other.id || other.fallbackYoutubeId == id ||
         (fallbackYoutubeId != null && fallbackYoutubeId == other.fallbackYoutubeId)
 
+/**
+ * Extrapolates a desktop peer's [State.scrobble] handoff to [nowMs] while the
+ * desktop is actively playing (not buffering or ended), so taking playback back
+ * preserves listening time accumulated since the last Connect [State] frame.
+ */
+internal fun extrapolateScrobbleHandoff(
+    state: State,
+    receivedAtMs: Long,
+    nowMs: Long,
+): ScrobbleHandoff? {
+    val base = state.scrobble ?: return null
+    val elapsed = if (state.active && state.playing && !state.buffering && !state.ended) {
+        (nowMs - receivedAtMs).coerceAtLeast(0L)
+    } else {
+        0L
+    }
+    val rawListened = (base.listenedMs.coerceAtLeast(0L) + elapsed).coerceAtLeast(0L)
+    val cappedListened = state.durationMs.takeIf { it > 0L }?.let { rawListened.coerceAtMost(it) } ?: rawListened
+    if (cappedListened <= 0L && base.credited.isEmpty()) return null
+    return base.copy(listenedMs = cappedListened)
+}
+
+/**
+ * Returns the portable wire identifiers that identify [track] for one-shot
+ * cross-device scrobble handoff matching.
+ */
+internal fun connectTrackMatchIds(track: ConnectTrack): Set<String> = buildSet {
+    if (track.id.isNotBlank()) add(track.id)
+    track.fallbackYoutubeId?.takeIf { it.isNotBlank() }?.let(::add)
+}
+
 /** Controls received while Media3 is preparing a replacement queue, on the main thread. */
 internal class IncomingQueue(val from: String) {
     private val controls = ArrayDeque<Control>()

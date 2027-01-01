@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.R
 import com.music.bitchord.data.model.Account
+import com.music.bitchord.data.navidrome.NavidromeConfig
 import com.music.bitchord.data.scrobbling.ResonanceManager
 import com.music.bitchord.data.settings.AppSettings
 import kotlin.math.roundToInt
@@ -71,6 +72,10 @@ fun AccountAndScrobblingScreen(
     val resonancePrimaryArtistOnly by AppSettings.resonancePrimaryArtistOnly.collectAsStateWithLifecycle()
     val resonanceThresholdPercent by AppSettings.resonanceThresholdPercent.collectAsStateWithLifecycle()
     val resonanceConfigured = ResonanceManager.isConfigured(resonanceServer, resonanceUsername, resonanceApiKey)
+    val navidromeUrl by NavidromeConfig.serverUrl.collectAsStateWithLifecycle()
+    val navidromeServerForwardsLastFm by NavidromeConfig.serverForwardsLastFm.collectAsStateWithLifecycle()
+    val navidromeServerForwardsListenBrainz by NavidromeConfig.serverForwardsListenBrainz.collectAsStateWithLifecycle()
+    val navidromeConfigured = NavidromeConfig.isConfigured() || navidromeUrl.isNotBlank()
     val discordToken by AppSettings.discordToken.collectAsStateWithLifecycle()
     val discordUsername by AppSettings.discordUsername.collectAsStateWithLifecycle()
     val discordRpcEnabled by AppSettings.discordRpcEnabled.collectAsStateWithLifecycle()
@@ -336,6 +341,38 @@ fun AccountAndScrobblingScreen(
                         onSliderValue = { AppSettings.setResonanceThresholdPercent(it.roundToInt()) },
                         valueRange = 10f..100f,
                         steps = 17,
+                    )
+                }
+                if (navidromeConfigured) {
+                    RowDivider()
+                    SettingsRow(
+                        icon = SfIcons.Cloud,
+                        title = stringResource(R.string.navidrome_server_forwards_lastfm),
+                        subtitle = stringResource(R.string.navidrome_server_forwards_lastfm_subtitle),
+                        trailing = {
+                            IosSwitch(
+                                checked = navidromeServerForwardsLastFm,
+                                onCheckedChange = NavidromeConfig::setServerForwardsLastFm,
+                            )
+                        },
+                        onClick = {
+                            NavidromeConfig.setServerForwardsLastFm(!navidromeServerForwardsLastFm)
+                        },
+                    )
+                    RowDivider()
+                    SettingsRow(
+                        icon = SfIcons.Cloud,
+                        title = stringResource(R.string.navidrome_server_forwards_listenbrainz),
+                        subtitle = stringResource(R.string.navidrome_server_forwards_listenbrainz_subtitle),
+                        trailing = {
+                            IosSwitch(
+                                checked = navidromeServerForwardsListenBrainz,
+                                onCheckedChange = NavidromeConfig::setServerForwardsListenBrainz,
+                            )
+                        },
+                        onClick = {
+                            NavidromeConfig.setServerForwardsListenBrainz(!navidromeServerForwardsListenBrainz)
+                        },
                     )
                 }
             }

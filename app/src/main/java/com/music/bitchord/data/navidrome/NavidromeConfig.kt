@@ -25,6 +25,9 @@ object NavidromeConfig {
     private const val KEY_PREFER_OWNED_ON_YOUTUBE = "prefer_owned_on_youtube"
     private const val KEY_MOBILE_STREAM_POLICY = "mobile_stream_policy"
     private const val KEY_LARGE_FILE_THRESHOLD_MB = "large_file_threshold_mb"
+    private const val KEY_SERVER_SCROBBLES_EXTERNALLY = "server_scrobbles_externally"
+    private const val KEY_SERVER_FORWARDS_LASTFM = "server_forwards_lastfm"
+    private const val KEY_SERVER_FORWARDS_LISTENBRAINZ = "server_forwards_listenbrainz"
 
     private const val DEFAULT_LARGE_FILE_THRESHOLD_MB = 60
 
@@ -57,6 +60,27 @@ object NavidromeConfig {
     private val _largeFileThresholdMb = MutableStateFlow(DEFAULT_LARGE_FILE_THRESHOLD_MB)
     val largeFileThresholdMb: StateFlow<Int> = _largeFileThresholdMb.asStateFlow()
 
+    /**
+     * Opt-in per-service flags indicating the user's Navidrome server already
+     * forwards `scrobble.view` plays to Last.fm and/or ListenBrainz. Default to
+     * false so users without server-side forwarding never silently lose listens.
+     *
+     * Note: OpenSubsonic `scrobble.view` only confirms Navidrome accepted the
+     * listen; Aria cannot verify downstream delivery to Last.fm or ListenBrainz.
+     */
+    private val _serverForwardsLastFm = MutableStateFlow(false)
+    val serverForwardsLastFm: StateFlow<Boolean> = _serverForwardsLastFm.asStateFlow()
+
+    private val _serverForwardsListenBrainz = MutableStateFlow(false)
+    val serverForwardsListenBrainz: StateFlow<Boolean> = _serverForwardsListenBrainz.asStateFlow()
+
+    /**
+     * Backward-compatible combined view (true when both Last.fm and
+     * ListenBrainz forwarding switches are enabled).
+     */
+    private val _serverScrobblesExternally = MutableStateFlow(false)
+    val serverScrobblesExternally: StateFlow<Boolean> = _serverScrobblesExternally.asStateFlow()
+
     @Synchronized
     fun init(context: Context) {
         val store = EncryptedPrefs.open(context, PREFS_SECURE, PREFS_PLAIN)
@@ -74,6 +98,20 @@ object NavidromeConfig {
         _largeFileThresholdMb.value = store
             .getInt(KEY_LARGE_FILE_THRESHOLD_MB, DEFAULT_LARGE_FILE_THRESHOLD_MB)
             .coerceIn(0, 2048)
+        val legacyExternal = store.getBoolean(KEY_SERVER_SCROBBLES_EXTERNALLY, false)
+        val forwardsLastFm = if (store.contains(KEY_SERVER_FORWARDS_LASTFM)) {
+            store.getBoolean(KEY_SERVER_FORWARDS_LASTFM, false)
+        } else {
+            legacyExternal
+        }
+        val forwardsListenBrainz = if (store.contains(KEY_SERVER_FORWARDS_LISTENBRAINZ)) {
+            store.getBoolean(KEY_SERVER_FORWARDS_LISTENBRAINZ, false)
+        } else {
+            legacyExternal
+        }
+        _serverForwardsLastFm.value = forwardsLastFm
+        _serverForwardsListenBrainz.value = forwardsListenBrainz
+        _serverScrobblesExternally.value = forwardsLastFm && forwardsListenBrainz
     }
 
     fun isConfigured(): Boolean =
@@ -139,6 +177,37 @@ object NavidromeConfig {
         val clamped = mb.coerceIn(0, 2048)
         _largeFileThresholdMb.value = clamped
         prefs?.edit()?.putInt(KEY_LARGE_FILE_THRESHOLD_MB, clamped)?.apply()
+    }
+
+    fun setServerForwardsLastFm(enabled: Boolean) {
+        _serverForwardsLastFm.value = enabled
+        val combined = enabled && _serverForwardsListenBrainz.value
+        _serverScrobblesExternally.value = combined
+        prefs?.edit()
+            ?.putBoolean(KEY_SERVER_FORWARDS_LASTFM, enabled)
+            ?.putBoolean(KEY_SERVER_SCROBBLES_EXTERNALLY, combined)
+            ?.apply()
+    }
+
+    fun setServerForwardsListenBrainz(enabled: Boolean) {
+        _serverForwardsListenBrainz.value = enabled
+        val combined = _serverForwardsLastFm.value && enabled
+        _serverScrobblesExternally.value = combined
+        prefs?.edit()
+            ?.putBoolean(KEY_SERVER_FORWARDS_LISTENBRAINZ, enabled)
+            ?.putBoolean(KEY_SERVER_SCROBBLES_EXTERNALLY, combined)
+            ?.apply()
+    }
+
+    fun setServerScrobblesExternally(enabled: Boolean) {
+        _serverForwardsLastFm.value = enabled
+        _serverForwardsListenBrainz.value = enabled
+        _serverScrobblesExternally.value = enabled
+        prefs?.edit()
+            ?.putBoolean(KEY_SERVER_FORWARDS_LASTFM, enabled)
+            ?.putBoolean(KEY_SERVER_FORWARDS_LISTENBRAINZ, enabled)
+            ?.putBoolean(KEY_SERVER_SCROBBLES_EXTERNALLY, enabled)
+            ?.apply()
     }
 
     fun currentPassword(): String = passwordCache

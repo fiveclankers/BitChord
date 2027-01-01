@@ -506,7 +506,7 @@ fun SettingsScreen(
                     NetworkServerRow(onClick = { showServer = true })
                 }
                 val connectTitle = stringResource(R.string.connect_to_pc)
-                row(connectTitle, "sonora", "pair", "sync", "desktop", "computer", "laptop", "devices", "connect", "transfer") {
+                row(connectTitle, "sonora", "pair", "sync", "desktop", "computer", "laptop", "devices", "connect", "transfer", "apple", "apple music", "aac", "musickit") {
                     ConnectSettingsRow(onClick = onConnect)
                 }
                 val proxyTitle = stringResource(R.string.proxy)
@@ -579,7 +579,7 @@ fun SettingsScreen(
             SearchableSettingsGroup(search, header = stringResource(R.string.audio_quality)) {
                 val sourceTitle = stringResource(R.string.source)
                 val sourceSubtitle = stringResource(R.string.sources_subtitle)
-                row(sourceTitle, sourceSubtitle, "addon", "lossless") {
+                row(sourceTitle, sourceSubtitle, "addon", "lossless", "apple", "apple music", "aac", "sonora", "musickit") {
                     SettingsRow(
                         icon = SfIcons.Extension,
                         title = sourceTitle,

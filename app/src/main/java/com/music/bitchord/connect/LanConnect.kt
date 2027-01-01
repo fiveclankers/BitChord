@@ -20,14 +20,19 @@ import com.music.bitchord.BuildConfig
 import com.music.bitchord.R
 import com.music.bitchord.data.Http
 import com.music.bitchord.data.LikeState
+import com.music.bitchord.data.apple.AppleMusicConfig
+import com.music.bitchord.data.apple.ApplePlaybackBridge
 import com.music.bitchord.data.lyrics.LyricAlignment
 import com.music.bitchord.data.lyrics.LyricLine
 import com.music.bitchord.data.lyrics.LyricsRepository
 import com.music.bitchord.data.lyrics.LyricsSource
+import com.music.bitchord.data.navidrome.NavidromeConfig
 import com.music.bitchord.data.navidrome.NavidromeIndex
 import com.music.bitchord.data.navidrome.NavidromeProbe
 import com.music.bitchord.data.navidrome.ProbeState
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.sources.TrackMatcher
+import com.music.bitchord.download.Downloads
 import com.music.bitchord.data.model.LikeStatus
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.playback.NavidromePlaybackBridge
@@ -200,6 +205,20 @@ object LanConnect {
     private var pairingDecision: CompletableDeferred<Boolean>? = null
 
     private var speaker: PcSpeaker? = null
+    private var localPlayerProvider: (() -> ExoPlayer?)? = null
+    private var scrobbleHandoffProvider: ((mediaId: String) -> ScrobbleHandoff?)? = null
+    private var scrobbleHandoffReceiver: ((matchIds: Set<String>, handoff: ScrobbleHandoff?) -> Unit)? = null
+
+    /** Set when the listener explicitly pulls playback onto this phone; prevents auto-route from fighting them. */
+    @Volatile
+    private var localOverrideActive = false
+
+    /** Track ids recently rejected by Sonora so auto-routing never retries them in a loop. */
+    private val rejectedAutoRouteMediaIds = ConcurrentHashMap.newKeySet<String>()
+
+    /** Background evaluation job for optional paired Sonora auto-routing (off-main download/index checks). */
+    private var autoRouteJob: Job? = null
+    private var pendingAutoRouteKey: Pair<String, String>? = null
 
     fun init(context: Context) {
         if (::app.isInitialized) return
@@ -239,6 +258,10 @@ object LanConnect {
         val s = store ?: return
         s.forget(id)
         _paired.value = s.paired()
+        if (AppleMusicConfig.preferredPeerId.value == id) {
+            cancelPendingAutoRoute()
+            AppleMusicConfig.onPeerForgotten(id)
+        }
         sessions[id]?.close("forgotten")
     }
 
@@ -391,6 +414,8 @@ object LanConnect {
     fun createSpeaker(
         localPlayer: () -> ExoPlayer?,
         onChanged: () -> Unit,
+        captureScrobbleHandoff: (mediaId: String) -> ScrobbleHandoff? = { null },
+        onIncomingScrobbleHandoff: (matchIds: Set<String>, handoff: ScrobbleHandoff?) -> Unit = { _, _ -> },
     ): RemoteSpeaker = PcSpeaker(
         localPlayer = localPlayer,
         send = { peer, message -> sessions[peer]?.send(message) != null },
@@ -402,24 +427,41 @@ object LanConnect {
             val name = _peers.value.firstOrNull { it.id == peer }?.name ?: "PC"
             toast(message ?: app.getString(R.string.connect_track_not_portable, name))
         },
+        onRejectedMedia = { mediaId ->
+            rejectedAutoRouteMediaIds.add(mediaId)
+        },
+        captureScrobbleHandoff = captureScrobbleHandoff,
+        onTakeBackHandoff = onIncomingScrobbleHandoff,
         onChanged = {
             val active = speaker?.takeIf { it.active }
             _speakerPeer.value = active?.peerId
             _speakerVolume.value = active?.let { it.deviceVolume / 100f }
             onChanged()
         },
-    ).also { speaker = it }
+    ).also {
+        localPlayerProvider = localPlayer
+        scrobbleHandoffProvider = captureScrobbleHandoff
+        scrobbleHandoffReceiver = onIncomingScrobbleHandoff
+        speaker = it
+    }
 
     fun releaseSpeaker() {
+        cancelPendingAutoRoute()
         speaker?.takeIf { it.active }?.stop(resumeHere = false)
         speaker = null
+        localPlayerProvider = null
+        scrobbleHandoffProvider = null
+        scrobbleHandoffReceiver = null
         _speakerPeer.value = null
         _speakerVolume.value = null
     }
 
     /** The output drawer's row for a desktop. Main thread. */
     fun selectPeer(id: String) {
+        cancelPendingAutoRoute()
         disconnectedSpeaker = null
+        localOverrideActive = false
+        rejectedAutoRouteMediaIds.clear()
         cancelLoad()
         if (speaker?.peerId == id && speaker?.active == true) return
         // One speaker at a time: a receiver lets go first, and the desktop
@@ -468,9 +510,183 @@ object LanConnect {
         s.attach(id, state, peer.queue)
     }
 
+    /** Hands playback to the preferred (or first connected) paired Sonora PC. */
+    fun selectPreferredSonoraPeer(): Boolean {
+        val targetId = AppleMusicConfig.resolveTargetPeerId(
+            connectedPeerIds = _peers.value.map { it.id },
+            pairedSonoraEnabled = true,
+            preferredPeerId = AppleMusicConfig.preferredPeerId.value,
+        ) ?: return false
+        selectPeer(targetId)
+        return true
+    }
+
+    /** Clears the local-phone override (for example when the user enables auto-routing). */
+    fun clearLocalOverride() {
+        localOverrideActive = false
+        rejectedAutoRouteMediaIds.clear()
+    }
+
+    /** Cancels any in-flight paired Sonora auto-route evaluation. Main thread. */
+    fun cancelPendingAutoRoute() {
+        autoRouteJob?.cancel()
+        autoRouteJob = null
+        pendingAutoRouteKey = null
+    }
+
+    /**
+     * When the user has explicitly opted into paired Sonora Apple Music auto-routing,
+     * hands eligible locally-started tracks over to the chosen connected Sonora PC.
+     *
+     * Respects **Navidrome > Apple Music (paired Sonora) > YouTube Music**:
+     * - Explicit preferred PC selection is strict (never routes to a different PC).
+     * - Blocking download-file `stat` checks and Navidrome library matching run off
+     *   the main thread on [Dispatchers.IO].
+     * - Before committing `selectPeer`, live state on the main thread (same current
+     *   media item, active play intent, settings, output, strict peer, overrides) is
+     *   re-verified atomically so fast skips, pauses, or setting changes never hand
+     *   off the wrong song or device.
+     */
+    fun maybeAutoRouteToSonora(item: androidx.media3.common.MediaItem?, playing: Boolean) {
+        if (item == null || !playing) {
+            cancelPendingAutoRoute()
+            return
+        }
+        if (!AppleMusicConfig.pairedSonoraEnabled.value || !AppleMusicConfig.autoRouteToSonora.value) {
+            cancelPendingAutoRoute()
+            return
+        }
+        if (incoming != null || localOverrideActive) {
+            cancelPendingAutoRoute()
+            return
+        }
+        if (speaker?.active == true ||
+            CastController.state.value.casting ||
+            WearBridge.watchOutput.value.active ||
+            com.music.bitchord.data.listentogether.ListenTogether.state.value.inParty
+        ) {
+            cancelPendingAutoRoute()
+            return
+        }
+        val mediaId = item.mediaId.takeIf { it.isNotBlank() } ?: run {
+            cancelPendingAutoRoute()
+            return
+        }
+        val targetPeerId = AppleMusicConfig.resolveTargetPeerId(
+            connectedPeerIds = _peers.value.map { it.id },
+        ) ?: run {
+            cancelPendingAutoRoute()
+            return
+        }
+        val song = item.toSong()
+        val isLocalUri = mediaId.startsWith("content://") ||
+            mediaId.startsWith("file://") ||
+            song.localUri != null
+        val isNavidromeKey = NavidromeIndex.isNavidromeKey(mediaId)
+        val initialNavidromeEnabled = NavidromeConfig.isConfigured() && NavidromeConfig.enabled.value
+        val initialProbe = NavidromeProbe.status.value.state
+        // Fast synchronous pre-filter without disk I/O or index scanning.
+        val fastEligible = AppleMusicConfig.shouldAutoRouteToSonora(
+            mediaId = mediaId,
+            pairedSonoraEnabled = true,
+            autoRouteToSonora = true,
+            hasTargetPeer = true,
+            isPlaying = true,
+            isLocalOrDownloaded = isLocalUri,
+            isVideo = song.isVideo,
+            isPodcast = song.isPodcast,
+            hasActiveRemoteOutput = false,
+            inListenTogetherParty = false,
+            localOverrideActive = false,
+            rejectedByPeer = mediaId in rejectedAutoRouteMediaIds,
+            isNavidromeKey = isNavidromeKey,
+            navidromeConfiguredAndEnabled = initialNavidromeEnabled,
+            navidromePreferOwnedOnYouTube = NavidromeConfig.preferOwnedOnYouTube.value,
+            navidromeProbeState = initialProbe,
+            navidromeLibraryMatch = false,
+        )
+        if (!fastEligible) {
+            cancelPendingAutoRoute()
+            return
+        }
+        val requestKey = mediaId to targetPeerId
+        if (autoRouteJob?.isActive == true && pendingAutoRouteKey == requestKey) return
+        cancelPendingAutoRoute()
+        pendingAutoRouteKey = requestKey
+        val title = song.title
+        val artist = song.artist
+        val durationSec = TrackMatcher.secondsOf(song.durationText)
+        val isVideo = song.isVideo
+        val isPodcast = song.isPodcast
+        val isrc = ApplePlaybackBridge.isrcFor(mediaId)
+        val job = scope.launch(Dispatchers.IO) {
+            val self = coroutineContext[Job]
+            val isDownloaded = Downloads.verifiedSavedUri(mediaId) != null
+            val navidromeLibraryMatch = if (!isDownloaded &&
+                !isNavidromeKey &&
+                NavidromeConfig.isConfigured() &&
+                NavidromeConfig.enabled.value &&
+                NavidromeConfig.preferOwnedOnYouTube.value &&
+                NavidromeProbe.status.value.state != ProbeState.OFFLINE
+            ) {
+                NavidromeIndex.match(
+                    title = title,
+                    artist = artist,
+                    durationSec = durationSec,
+                    isrc = isrc,
+                ) != null
+            } else {
+                false
+            }
+            withContext(Dispatchers.Main) {
+                if (autoRouteJob !== self) return@withContext
+                autoRouteJob = null
+                pendingAutoRouteKey = null
+                val player = localPlayerProvider?.invoke() ?: return@withContext
+                val currentItem = player.currentMediaItem
+                val stillPlaying = player.playWhenReady && player.playbackState != Player.STATE_ENDED
+                val currentTargetPeerId = AppleMusicConfig.resolveTargetPeerId(
+                    connectedPeerIds = _peers.value.map { it.id },
+                )
+                val commit = AppleMusicConfig.shouldCommitAutoRoute(
+                    AppleMusicConfig.AutoRouteCommitCheck(
+                        expectedMediaId = mediaId,
+                        currentMediaId = currentItem?.mediaId,
+                        expectedTargetPeerId = targetPeerId,
+                        currentTargetPeerId = currentTargetPeerId,
+                        isPlaying = stillPlaying,
+                        pairedSonoraEnabled = AppleMusicConfig.pairedSonoraEnabled.value,
+                        autoRouteToSonora = AppleMusicConfig.autoRouteToSonora.value,
+                        hasActiveRemoteOutput = speaker?.active == true ||
+                            CastController.state.value.casting ||
+                            WearBridge.watchOutput.value.active,
+                        inListenTogetherParty = com.music.bitchord.data.listentogether.ListenTogether.state.value.inParty,
+                        incomingLoadActive = incoming != null,
+                        localOverrideActive = localOverrideActive,
+                        rejectedByPeer = mediaId in rejectedAutoRouteMediaIds,
+                        isLocalOrDownloaded = isLocalUri || isDownloaded,
+                        isVideo = isVideo,
+                        isPodcast = isPodcast,
+                        isNavidromeKey = isNavidromeKey,
+                        navidromeConfiguredAndEnabled = NavidromeConfig.isConfigured() && NavidromeConfig.enabled.value,
+                        navidromePreferOwnedOnYouTube = NavidromeConfig.preferOwnedOnYouTube.value,
+                        navidromeProbeState = NavidromeProbe.status.value.state,
+                        navidromeLibraryMatch = navidromeLibraryMatch,
+                    ),
+                )
+                if (commit) {
+                    selectPeer(targetPeerId)
+                }
+            }
+        }
+        autoRouteJob = job
+    }
+
     /** Take the music back from the desktop onto this phone. */
     fun leavePeer(resumeHere: Boolean = true) {
+        cancelPendingAutoRoute()
         disconnectedSpeaker = null
+        if (resumeHere) localOverrideActive = true
         speaker?.takeIf { it.active }?.stop(resumeHere)
     }
 
@@ -555,7 +771,7 @@ object LanConnect {
      * doesn't flood the link; a rollback after YouTube refuses calls it again.
      */
     fun announceLike(videoId: String, status: LikeStatus) {
-        if (!isPortable(videoId) || NavidromeIndex.isNavidromeKey(videoId)) return
+        if (!isYoutubeTrackId(videoId)) return
         val message = Favorite(videoId, status == LikeStatus.LIKE)
         sessions.values.forEach { it.send(message) }
     }
@@ -698,7 +914,10 @@ object LanConnect {
         unregisterNsd()
         sessions.values.forEach { it.close("off") }
         scope.launch { s?.stop(500, 1500) }
-        main.post { leavePeer(resumeHere = false) }
+        main.post {
+            cancelPendingAutoRoute()
+            leavePeer(resumeHere = false)
+        }
     }
 
     private fun registerNsd() {
@@ -909,6 +1128,7 @@ object LanConnect {
     // ---- Messages --------------------------------------------------------------------
 
     private fun addPeer(hello: Hello) {
+        rejectedAutoRouteMediaIds.clear()
         val name = store?.find(hello.id)?.name ?: hello.name
         _peers.update { list -> list.filterNot { it.id == hello.id } + Peer(hello.id, name, hello.platform, hello.form) }
         sessions[hello.id]?.send(AddonsRequest)
@@ -938,6 +1158,7 @@ object LanConnect {
     private fun dispatch(from: String, message: ConnectMessage) {
         when (message) {
             is State -> {
+                message.track?.let(::recordWireTrackMetadata)
                 val before = _peers.value.firstOrNull { it.id == from }?.state
                 updatePeer(from) { it.copy(state = message, stateAt = android.os.SystemClock.elapsedRealtime()) }
                 speaker?.takeIf { it.peerId == from }?.onState(message)
@@ -950,6 +1171,7 @@ object LanConnect {
                 }
             }
             is Queue -> {
+                message.tracks.forEach(::recordWireTrackMetadata)
                 updatePeer(from) { it.copy(queue = message) }
                 speaker?.takeIf { it.peerId == from }?.onQueue(message)
             }
@@ -975,7 +1197,7 @@ object LanConnect {
             is Ping -> sessions[from]?.send(Pong(message.at))
             is LyricsRequest -> scope.launch { answerLyrics(from, message) }
             // The other device already told YouTube; this only repaints.
-            is Favorite -> if (isPortable(message.id) && !NavidromeIndex.isNavidromeKey(message.id)) {
+            is Favorite -> if (isYoutubeTrackId(message.id)) {
                 LikeState.set(message.id, if (message.liked) LikeStatus.LIKE else LikeStatus.INDIFFERENT)
             }
             else -> Unit
@@ -989,6 +1211,7 @@ object LanConnect {
         incoming = null
         loadJob?.cancel()
         loadJob = null
+        scrobbleHandoffReceiver?.invoke(emptySet(), null)
     }
 
     /** A desktop handing its music to this phone. */
@@ -997,8 +1220,10 @@ object LanConnect {
             sessions[from]?.send(ConnectError("unplayable"))
             return
         }
+        cancelPendingAutoRoute()
         cancelLoad()
         disconnectedSpeaker = null
+        localOverrideActive = true
         val pending = IncomingQueue(from)
         incoming = pending
         if (speaker?.active == true) {
@@ -1009,6 +1234,7 @@ object LanConnect {
         if (CastController.state.value.casting) CastController.disconnect(resumeHere = false)
         if (WearBridge.watchOutput.value.active) WearBridge.leaveWatchOutput()
         val songs = load.tracks.map { it.toSong() }
+        val targetTrack = load.tracks[load.index]
         val name = _peers.value.firstOrNull { it.id == from }?.name
         loadJob = scope.launch(Dispatchers.Main) {
             try {
@@ -1016,9 +1242,21 @@ object LanConnect {
                 withController { ready.complete(it) }
                 val c = withTimeoutOrNull(10_000L) { ready.await() }
                 if (c == null) {
+                    scrobbleHandoffReceiver?.invoke(emptySet(), null)
                     sessions[from]?.send(ConnectError("unplayable"))
                     return@launch
                 }
+                val matchIds = buildSet {
+                    addAll(connectTrackMatchIds(targetTrack))
+                    if (NavidromeIndex.isNavidromeKey(targetTrack.id)) {
+                        NavidromePlaybackBridge.fallbackYoutubeId(targetTrack.id)?.let(::add)
+                    } else if (isAppleTrackId(targetTrack.id)) {
+                        ApplePlaybackBridge.fallbackYoutubeId(targetTrack.id)?.let(::add)
+                    } else {
+                        NavidromePlaybackBridge.matchedSongId(targetTrack.id)?.let(NavidromeIndex::trackKey)?.let(::add)
+                    }
+                }
+                scrobbleHandoffReceiver?.invoke(matchIds, load.scrobble)
                 c.startQueue(songs, load.index, load.playing, load.shuffle) {
                     pending.initialPosition(load.positionMs)
                 }
@@ -1082,7 +1320,10 @@ object LanConnect {
                 "jump" -> {
                     fun matches(mediaId: String): Boolean =
                         mediaId == control.id ||
-                            NavidromePlaybackBridge.matchedSongId(mediaId)?.let(NavidromeIndex::trackKey) == control.id
+                            NavidromePlaybackBridge.matchedSongId(mediaId)?.let(NavidromeIndex::trackKey) == control.id ||
+                            (isAppleTrackId(mediaId) && ApplePlaybackBridge.fallbackYoutubeId(mediaId) == control.id) ||
+                            (control.id?.let(::isAppleTrackId) == true &&
+                                ApplePlaybackBridge.fallbackYoutubeId(control.id) == mediaId)
                     val wanted = control.index?.let { windowStart + it }
                     val at = when {
                         wanted != null && wanted in 0 until c.mediaItemCount &&
@@ -1230,13 +1471,22 @@ object LanConnect {
             repeat = Repeat.fromPlayer(c.repeatMode),
             shuffle = QueueShuffle.enabled.value,
             rate = c.playbackParameters.speed,
+            scrobble = if (!remote && item != null) scrobbleHandoffProvider?.invoke(item.mediaId) else null,
         )
         val previous = lastSent
         val expected = previous?.let {
             if (it.playing && !it.buffering) it.positionMs + ((now - lastSentAt) * it.rate).toLong() else it.positionMs
         }
         val changed = previous == null ||
-            previous.copy(positionMs = 0, durationMs = 0) != state.copy(positionMs = 0, durationMs = 0) ||
+            previous.copy(
+                positionMs = 0,
+                durationMs = 0,
+                scrobble = previous.scrobble?.copy(listenedMs = 0L),
+            ) != state.copy(
+                positionMs = 0,
+                durationMs = 0,
+                scrobble = state.scrobble?.copy(listenedMs = 0L),
+            ) ||
             kotlin.math.abs((expected ?: 0) - state.positionMs) > DRIFT_MS ||
             previous.durationMs != state.durationMs ||
             now - lastSentAt > 15_000
@@ -1304,9 +1554,34 @@ object LanConnect {
     }
 }
 
+/** Records optional cross-provider wire metadata (`fallbackYoutubeId`, `isrc`) locally. */
+internal fun recordWireTrackMetadata(track: ConnectTrack) {
+    if (isAppleTrackId(track.id)) {
+        if (!track.fallbackYoutubeId.isNullOrBlank()) {
+            ApplePlaybackBridge.recordFallbackYoutubeId(track.id, track.fallbackYoutubeId)
+        }
+        ApplePlaybackBridge.recordIsrc(track.id, track.isrc)
+        track.fallbackYoutubeId?.takeIf(::isYoutubeTrackId)?.let { ytId ->
+            ApplePlaybackBridge.recordIsrc(ytId, track.isrc)
+        }
+        return
+    }
+    if (NavidromeIndex.isNavidromeKey(track.id)) {
+        if (!track.fallbackYoutubeId.isNullOrBlank()) {
+            NavidromePlaybackBridge.recordFallbackYoutubeId(track.id, track.fallbackYoutubeId)
+        }
+        ApplePlaybackBridge.recordIsrc(track.id, track.isrc)
+        return
+    }
+    ApplePlaybackBridge.recordIsrc(track.id, track.isrc)
+}
+
 /** What a desktop needs to find and show one of this phone's tracks. */
 internal fun Song.toConnect(): ConnectTrack {
-    val resolvedNavidromeId = if (!NavidromeIndex.isNavidromeKey(videoId) &&
+    val isNavidrome = NavidromeIndex.isNavidromeKey(videoId)
+    val isApple = isAppleTrackId(videoId)
+    val resolvedNavidromeId = if (!isNavidrome &&
+        !isApple &&
         NavidromeProbe.status.value.state == ProbeState.ONLINE
     ) {
         NavidromePlaybackBridge.matchedSongId(videoId)
@@ -1315,6 +1590,17 @@ internal fun Song.toConnect(): ConnectTrack {
     }
     val connectId = resolvedNavidromeId?.let(NavidromeIndex::trackKey) ?: videoId
     val safeThumbnail = if (connectId.startsWith("navidrome:")) null else thumbnailUrl
+    val navidromeTrack = (resolvedNavidromeId ?: NavidromeIndex.songIdFromKey(connectId))
+        ?.let(NavidromeIndex::trackById)
+    val resolvedFallbackYoutubeId = when {
+        resolvedNavidromeId != null -> videoId.takeIf(::isYoutubeTrackId)
+        NavidromeIndex.isNavidromeKey(connectId) -> NavidromePlaybackBridge.fallbackYoutubeId(connectId)
+        isAppleTrackId(connectId) -> ApplePlaybackBridge.fallbackYoutubeId(connectId)
+        else -> null
+    }
+    val resolvedIsrc = navidromeTrack?.isrc?.takeIf { it.isNotBlank() }
+        ?: ApplePlaybackBridge.isrcFor(connectId)
+        ?: ApplePlaybackBridge.isrcFor(videoId)
     return ConnectTrack(
         id = connectId,
         title = title,
@@ -1326,21 +1612,14 @@ internal fun Song.toConnect(): ConnectTrack {
         thumbnail = safeThumbnail,
         explicit = isExplicit == true,
         video = isVideo,
-        fallbackYoutubeId = if (resolvedNavidromeId != null) {
-            videoId
-        } else if (NavidromeIndex.isNavidromeKey(connectId)) {
-            NavidromePlaybackBridge.fallbackYoutubeId(connectId)
-        } else {
-            null
-        },
+        fallbackYoutubeId = resolvedFallbackYoutubeId,
+        isrc = resolvedIsrc,
     )
 }
 
 internal fun ConnectTrack.toSong(): Song {
+    recordWireTrackMetadata(this)
     val navidromeSongId = NavidromeIndex.songIdFromKey(id)
-    if (navidromeSongId != null && !fallbackYoutubeId.isNullOrBlank()) {
-        NavidromePlaybackBridge.recordFallbackYoutubeId(id, fallbackYoutubeId)
-    }
     val indexedTrack = navidromeSongId?.let(NavidromeIndex::trackById)
     val resolvedThumb = thumbnail?.takeIf { it.isNotBlank() }
         ?: indexedTrack?.coverArtId?.let { NavidromeIndex.coverArtUrl(it) }

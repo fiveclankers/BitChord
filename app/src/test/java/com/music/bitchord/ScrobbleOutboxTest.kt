@@ -360,4 +360,24 @@ class ScrobbleOutboxTest {
 
             assertFalse(box(store).enqueue(event()))
         }
+
+    @Test
+    fun `a duplicate callback after delivery is suppressed across restart while a repeat listen passes`() =
+        runTest {
+            val store = FakeStore()
+            val first = box(store)
+            assertTrue(first.enqueue(event(timestamp = 1_700_000_000L)))
+            assertEquals(1, first.drain(setOf("lastfm:alice")) { ScrobbleDelivery.Sent }.sent)
+
+            // Same play re-emitted after fast delivery -> suppressed.
+            assertFalse(first.enqueue(event(timestamp = 1_700_000_000L)))
+
+            // Same play re-emitted after process restart -> still suppressed.
+            val reopened = box(store)
+            assertFalse(reopened.enqueue(event(timestamp = 1_700_000_000L)))
+
+            // Legitimate repeat listen has a new start timestamp -> accepted.
+            assertTrue(reopened.enqueue(event(timestamp = 1_700_000_240L)))
+            assertEquals(1, reopened.pendingCount())
+        }
 }

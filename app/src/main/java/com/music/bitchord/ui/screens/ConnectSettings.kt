@@ -42,6 +42,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.R
 import com.music.bitchord.connect.LanConnect
 import com.music.bitchord.connect.PairedDevice
+import com.music.bitchord.connect.isAppleTrackId
+import com.music.bitchord.data.apple.AppleMusicConfig
 import com.music.bitchord.ui.components.IosSwitch
 import com.music.bitchord.ui.components.PillTextField
 import com.music.bitchord.ui.components.QrCode
@@ -85,6 +87,9 @@ fun ConnectScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) 
     val peers by LanConnect.peers.collectAsStateWithLifecycle()
     val paired by LanConnect.paired.collectAsStateWithLifecycle()
     val speakerPeer by LanConnect.speakerPeer.collectAsStateWithLifecycle()
+    val applePairedEnabled by AppleMusicConfig.pairedSonoraEnabled.collectAsStateWithLifecycle()
+    val appleAutoRoute by AppleMusicConfig.autoRouteToSonora.collectAsStateWithLifecycle()
+    val applePreferredPeerId by AppleMusicConfig.preferredPeerId.collectAsStateWithLifecycle()
     // Read so an addon added from a PC's list shows as Added straight away.
     @Suppress("UNUSED_VARIABLE")
     val sources by com.music.bitchord.data.sources.SourceRegistry.configs.collectAsStateWithLifecycle()
@@ -190,6 +195,104 @@ fun ConnectScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) 
                         },
                     )
                 }
+            }
+        }
+
+        val activeSpeakerPeer = peers.firstOrNull { it.id == speakerPeer }
+        val preferredPairedDevice = applePreferredPeerId?.let { id -> paired.firstOrNull { it.id == id } }
+        val targetSonoraPeer = AppleMusicConfig.resolveTargetPeerId(
+            connectedPeerIds = peers.map { it.id },
+            pairedSonoraEnabled = true,
+            preferredPeerId = applePreferredPeerId,
+        )?.let { targetId -> peers.firstOrNull { it.id == targetId } }
+        val activeTrackIsApple = activeSpeakerPeer?.state?.track?.id?.let(::isAppleTrackId) == true
+
+        SettingsGroup(
+            header = stringResource(R.string.apple_music_sonora_header),
+            footer = stringResource(R.string.apple_music_sonora_footer),
+        ) {
+            SettingsRow(
+                icon = SfIcons.GraphicEq,
+                title = stringResource(R.string.apple_music_sonora_enable),
+                subtitle = stringResource(R.string.apple_music_sonora_enable_subtitle),
+                trailing = {
+                    IosSwitch(
+                        checked = applePairedEnabled,
+                        onCheckedChange = { AppleMusicConfig.setPairedSonoraEnabled(it) },
+                    )
+                },
+                onClick = { AppleMusicConfig.setPairedSonoraEnabled(!applePairedEnabled) },
+            )
+            if (applePairedEnabled) {
+                RowDivider()
+                SettingsRow(
+                    icon = Icons.Rounded.Laptop,
+                    title = stringResource(R.string.apple_music_sonora_auto_route),
+                    subtitle = stringResource(R.string.apple_music_sonora_auto_route_subtitle),
+                    trailing = {
+                        IosSwitch(
+                            checked = appleAutoRoute,
+                            onCheckedChange = { on ->
+                                if (on) LanConnect.clearLocalOverride()
+                                AppleMusicConfig.setAutoRouteToSonora(on)
+                            },
+                        )
+                    },
+                    onClick = {
+                        val next = !appleAutoRoute
+                        if (next) LanConnect.clearLocalOverride()
+                        AppleMusicConfig.setAutoRouteToSonora(next)
+                    },
+                )
+                if (paired.isNotEmpty()) {
+                    RowDivider()
+                    val selectedName = preferredPairedDevice?.name
+                        ?: stringResource(R.string.apple_music_sonora_any_pc)
+                    SettingsRow(
+                        icon = Icons.Rounded.Computer,
+                        title = stringResource(R.string.apple_music_sonora_preferred_pc),
+                        value = selectedName,
+                        onClick = {
+                            val ids = listOf<String?>(null) + paired.map { it.id }
+                            val nextIdx = (ids.indexOf(applePreferredPeerId) + 1) % ids.size
+                            AppleMusicConfig.setPreferredPeerId(ids[nextIdx])
+                        },
+                    )
+                }
+                RowDivider()
+                val statusText = when {
+                    activeSpeakerPeer != null && activeTrackIsApple ->
+                        stringResource(R.string.apple_music_sonora_status_playing_apple, activeSpeakerPeer.name)
+                    activeSpeakerPeer != null ->
+                        stringResource(R.string.apple_music_sonora_status_playing_pc, activeSpeakerPeer.name)
+                    targetSonoraPeer != null ->
+                        stringResource(R.string.apple_music_sonora_status_ready, targetSonoraPeer.name)
+                    preferredPairedDevice != null ->
+                        stringResource(R.string.apple_music_sonora_status_preferred_offline, preferredPairedDevice.name)
+                    else ->
+                        stringResource(R.string.apple_music_sonora_status_waiting)
+                }
+                SettingsRow(
+                    icon = if (activeSpeakerPeer != null) Icons.Rounded.Computer else SfIcons.Phone,
+                    title = statusText,
+                    trailing = when {
+                        activeSpeakerPeer != null -> {
+                            {
+                                TextButton(onClick = { LanConnect.leavePeer(resumeHere = true) }) {
+                                    Text(stringResource(R.string.apple_music_sonora_play_on_phone))
+                                }
+                            }
+                        }
+                        targetSonoraPeer != null -> {
+                            {
+                                TextButton(onClick = { LanConnect.selectPeer(targetSonoraPeer.id) }) {
+                                    Text(stringResource(R.string.apple_music_sonora_play_on_pc))
+                                }
+                            }
+                        }
+                        else -> null
+                    },
+                )
             }
         }
 

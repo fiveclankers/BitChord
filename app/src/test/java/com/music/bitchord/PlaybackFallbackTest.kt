@@ -70,4 +70,17 @@ class PlaybackFallbackTest {
             PlaybackFallback.directYouTubeSourceUri(failed),
         )
     }
+
+    @Test
+    fun `apple virtual uri is treated as an alternative until forced to direct YouTube`() {
+        val appleUri = "bitchord://apple?id=1440857781&fy=a5uQMwRMHcs&n=Instant%20Crush&a=Daft%20Punk"
+        assertTrue(PlaybackFallback.isAlternative(appleUri, substitutedYouTube = false))
+
+        val forced = PlaybackFallback.directYouTubeSourceUri(appleUri)
+        assertEquals(
+            "bitchord://apple?id=1440857781&fy=a5uQMwRMHcs&n=Instant%20Crush&a=Daft%20Punk&direct_youtube=1&q=original",
+            forced,
+        )
+        assertFalse(PlaybackFallback.isAlternative(forced, substitutedYouTube = false))
+    }
 }

@@ -4,7 +4,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
@@ -144,16 +147,24 @@ class ScrobbleOutbox(
     private var events = mutableListOf<PendingScrobble>()
 
     /**
+     * Bounded set of keys already accepted by their service, so a duplicate
+     * callback arriving after fast delivery (or across a restart) cannot send
+     * the same `(provider, account, artist, track, timestampSeconds)` play a
+     * second time. Legitimate repeat listens carry a new timestamp and pass.
+     */
+    private val recentlySent = LinkedHashSet<String>()
+
+    /**
      * Accepts [event] for delivery.
      *
-     * Returns false when an identical listen is already queued — that is a
-     * duplicate callback, not a failure, and the caller should not schedule
-     * anything for it.
+     * Returns false when an identical listen is already queued or was already
+     * delivered — that is a duplicate callback, not a failure, and the caller
+     * should not schedule anything for it.
      */
     fun enqueue(event: PendingScrobble): Boolean =
         synchronized(lock) {
             loadLocked()
-            if (events.any { it.key == event.key }) return false
+            if (event.key in recentlySent || events.any { it.key == event.key }) return false
             events += event.copy(attempts = 0, nextAttemptAtMs = 0L, lastError = null)
             trimLocked()
             persistLocked()
@@ -177,10 +188,17 @@ class ScrobbleOutbox(
     /** Everything queued for one account, e.g. when that account signs out. */
     fun clearAccount(account: String): Int {
         if (account.isBlank()) return 0
-        return removeWhere { it.account == account }
+        return removeWhere(
+            predicate = { it.account == account },
+            sentKeyPredicate = { keyAccount(it) == account },
+        )
     }
 
-    fun clearProvider(provider: ScrobbleProvider): Int = removeWhere { it.provider == provider }
+    fun clearProvider(provider: ScrobbleProvider): Int =
+        removeWhere(
+            predicate = { it.provider == provider },
+            sentKeyPredicate = { it.startsWith("${provider.name}\u0000") },
+        )
 
     /**
      * Forgets every listen belonging to an account that is no longer signed in.
@@ -190,7 +208,11 @@ class ScrobbleOutbox(
      * a credential that has since been replaced; either way it must not sit on
      * disk, and must never be sent under the current account.
      */
-    fun retainAccounts(accounts: Set<String>): Int = removeWhere { it.account !in accounts }
+    fun retainAccounts(accounts: Set<String>): Int =
+        removeWhere(
+            predicate = { it.account !in accounts },
+            sentKeyPredicate = { keyAccount(it) !in accounts },
+        )
 
     /**
      * Attempts delivery of every due listen for [currentAccounts].
@@ -230,7 +252,8 @@ class ScrobbleOutbox(
                 if (index < 0) return@synchronized
                 when (outcome) {
                     ScrobbleDelivery.Sent -> {
-                        events.removeAt(index)
+                        val delivered = events.removeAt(index)
+                        recordSentLocked(delivered.key)
                         sent++
                     }
 
@@ -292,15 +315,36 @@ class ScrobbleOutbox(
         return (window + jitter(spread)).coerceAtLeast(0L)
     }
 
-    private fun removeWhere(predicate: (PendingScrobble) -> Boolean): Int =
+    private fun removeWhere(
+        predicate: (PendingScrobble) -> Boolean,
+        sentKeyPredicate: ((String) -> Boolean)? = null,
+    ): Int =
         synchronized(lock) {
             loadLocked()
             val before = events.size
             events.removeAll(predicate)
             val removed = before - events.size
-            if (removed > 0) persistLocked()
+            val removedSent = sentKeyPredicate?.let { recentlySent.removeAll(it) } ?: false
+            if (removed > 0 || removedSent) persistLocked()
             removed
         }
+
+    private fun recordSentLocked(key: String) {
+        recentlySent.remove(key)
+        recentlySent.add(key)
+        val limit = capacity.coerceAtLeast(1)
+        while (recentlySent.size > limit) {
+            val oldest = recentlySent.firstOrNull() ?: break
+            recentlySent.remove(oldest)
+        }
+    }
+
+    private fun keyAccount(key: String): String {
+        val first = key.indexOf('\u0000')
+        if (first < 0) return ""
+        val second = key.indexOf('\u0000', first + 1)
+        return if (second < 0) "" else key.substring(first + 1, second)
+    }
 
     /**
      * Drops the oldest rows once the queue is over [capacity].
@@ -321,6 +365,11 @@ class ScrobbleOutbox(
                 put("version", FORMAT_VERSION)
                 putJsonArray("events") {
                     events.forEach { add(json.encodeToJsonElement(PendingScrobble.serializer(), it)) }
+                }
+                if (recentlySent.isNotEmpty()) {
+                    putJsonArray("sentKeys") {
+                        recentlySent.forEach { add(it) }
+                    }
                 }
             }
         runCatching { store.write(payload.toString()) }
@@ -351,6 +400,13 @@ class ScrobbleOutbox(
         val unique = LinkedHashMap<String, PendingScrobble>()
         recovered.forEach { unique[it.key] = it }
         events = unique.values.toMutableList()
+        recentlySent.clear()
+        root["sentKeys"]
+            ?.let { element -> runCatching { element.jsonArray }.getOrNull() }
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotEmpty) }
+            ?.takeLast(capacity.coerceAtLeast(1))
+            ?.forEach { recentlySent.add(it) }
+        events.removeAll { it.key in recentlySent }
         trimLocked()
     }
 
