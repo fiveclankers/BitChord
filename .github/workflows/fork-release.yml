@@ -39,7 +39,8 @@ jobs:
           distribution: temurin
           cache: gradle
       - name: Install Android platform
-        run: sdkmanager 'platforms;android-37.0' 'build-tools;35.0.0'
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' 'build-tools;35.0.0'
       - name: Test phone app
         run: bash gradlew :app:testProdDebugUnitTest -PariaRevision="$GITHUB_RUN_NUMBER" -Pbitchord.bundleWear=false
       - name: Sign and verify Aria
