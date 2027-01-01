@@ -1,0 +1,225 @@
+{
+  "repo": "fiveclankers/BitChord",
+  "upstream_repo": "TeamBitChord/BitChord",
+  "upstream_branch": "main",
+  "target_branch": "main",
+  "review_branch": "sync/upstream-main",
+  "release_workflow": "fork-release.yml",
+  "release_paths": [
+    "app/**",
+    "shared/**",
+    "sharedUi/**",
+    "gradle/**",
+    "*.gradle.kts",
+    "gradle.properties",
+    ".github/workflows/fork-release.yml",
+    "scripts/stage-aria.sh"
+  ],
+  "sensitive_globs": {
+    "workflow": [
+      ".github/**"
+    ],
+    "build-dependency": [
+      "*.gradle",
+      "*.gradle.kts",
+      "**/*.gradle",
+      "**/*.gradle.kts",
+      "gradle/**",
+      "gradle.properties",
+      "gradlew",
+      "gradlew.bat",
+      "settings.gradle",
+      "settings.gradle.kts",
+      "local.properties",
+      "**/CMakeLists.txt",
+      "**/*.cmake",
+      "**/proguard-rules.pro",
+      "**/*.pro",
+      "**/libs/**",
+      "**/*.jar",
+      "**/*.aar",
+      "**/*.so",
+      "keystore*",
+      "**/*.jks",
+      "**/*.keystore",
+      "backend/go.mod",
+      "backend/go.sum",
+      "native/**",
+      "tools/**",
+      "**/.gitmodules",
+      "**/.gitattributes",
+      "**/.lfsconfig",
+      "**/buildSrc/**",
+      "**/build-logic/**",
+      "**/gradle.properties",
+      "**/local.properties",
+      "**/*.versions.toml",
+      "**/*.kts",
+      "**/CMakePresets.json",
+      "**/Android.mk",
+      "**/Application.mk",
+      "**/package.json",
+      "**/package-lock.json",
+      "**/go.mod",
+      "**/go.sum"
+    ],
+    "script": [
+      "scripts/**"
+    ],
+    "critical-fork-path": [
+      "app/src/**/AndroidManifest.xml",
+      "app/src/main/res/drawable/ic_launcher*",
+      "app/src/main/res/drawable/ic_logo*",
+      "app/src/main/res/drawable/ic_notification_logo*",
+      "app/src/main/res/mipmap*/**",
+      "app/src/main/res/values*/strings.xml",
+      "app/src/main/res/values/network_layout.xml",
+      "app/src/main/java/com/music/bitchord/data/AppUpdateChecker.kt",
+      "app/src/main/java/com/music/bitchord/ui/onboarding/**",
+      "app/src/main/java/com/music/bitchord/ui/player/AndroidLyricsShareSheet.kt",
+      "app/src/main/java/com/music/bitchord/ui/player/LyricsShare*",
+      "app/src/main/java/com/music/bitchord/ui/replay/**",
+      "app/src/main/java/com/music/bitchord/connect/**",
+      "app/src/main/java/com/music/bitchord/data/navidrome/**",
+      "app/src/main/java/com/music/bitchord/ui/network/**",
+      "app/src/main/java/com/music/bitchord/playback/PlaybackService.kt",
+      "app/src/main/java/com/music/bitchord/playback/PlayerConnection.kt",
+      "app/src/main/java/com/music/bitchord/playback/AudioCache.kt",
+      "app/src/main/java/com/music/bitchord/playback/PlaybackFallback.kt",
+      "app/src/main/java/com/music/bitchord/playback/QueueShuffle.kt",
+      "app/src/main/java/com/music/bitchord/MainActivity.kt",
+      "app/src/main/java/com/music/bitchord/BitChordApplication.kt",
+      "app/src/main/java/com/music/bitchord/ui/screens/ConnectSettings.kt",
+      "app/src/main/java/com/music/bitchord/ui/screens/SettingsSheet.kt",
+      "sharedUi/src/commonMain/kotlin/com/music/bitchord/ui/player/AudioOutputSheet.kt",
+      "sharedUi/src/commonMain/kotlin/com/music/bitchord/ui/player/PlayerHost.kt"
+    ]
+  },
+  "sensitive_extensions": [
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".py",
+    ".ps1",
+    ".bat",
+    ".cmd",
+    ".rb",
+    ".pl",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".ts"
+  ],
+  "overlap_exclude_globs": [],
+  "invariants": {
+    "required_files": [
+      ".github/workflows/fork-release.yml",
+      "scripts/stage-aria.sh",
+      "app/src/main/java/com/music/bitchord/connect/DesktopMirror.kt",
+      "app/src/main/java/com/music/bitchord/connect/LanConnect.kt",
+      "app/src/main/java/com/music/bitchord/connect/PcSpeaker.kt",
+      "app/src/main/java/com/music/bitchord/data/navidrome/NavidromeMatcher.kt",
+      "app/src/main/java/com/music/bitchord/ui/network/NetworkScreen.kt"
+    ],
+    "forbidden_globs": [
+      "app/src/main/res/mipmap-*/ic_launcher*.webp",
+      "app/src/main/res/mipmap-*/ic_launcher*.png"
+    ],
+    "file_contains": [
+      {
+        "path": "app/build.gradle.kts",
+        "description": "Aria Android applicationId, update prefix, and revision versioning",
+        "substrings": [
+          "applicationId = \"io.github.fiveclankers.aria\"",
+          "buildConfigField(\"String\", \"UPDATE_APK_PREFIX\", \"\\\"Aria-\\\"\")",
+          "providers.gradleProperty(\"ariaRevision\")",
+          "versionCode = 100000 + revision",
+          "versionName = \"1.0.$revision\"",
+          "resValue(\"string\", \"app_name\", \"Aria Dev\")"
+        ]
+      },
+      {
+        "path": "app/src/main/AndroidManifest.xml",
+        "description": "Aria launcher icon and BitChord Connect QR pairing intent filter",
+        "substrings": [
+          "android:icon=\"@mipmap/ic_launcher\"",
+          "android:scheme=\"bitchord-connect\"",
+          "android:host=\"pair\""
+        ]
+      },
+      {
+        "path": "app/src/dev/AndroidManifest.xml",
+        "description": "Aria Dev manifest label",
+        "substrings": [
+          "android:label=\"Aria Dev\""
+        ]
+      },
+      {
+        "path": "app/src/main/res/mipmap-anydpi/ic_launcher.xml",
+        "description": "Adaptive launcher icon wiring",
+        "substrings": [
+          "@drawable/ic_launcher_foreground",
+          "@drawable/ic_launcher_background"
+        ]
+      },
+      {
+        "path": "app/src/main/res/mipmap-anydpi/ic_launcher_round.xml",
+        "description": "Adaptive round launcher icon wiring",
+        "substrings": [
+          "@drawable/ic_launcher_foreground",
+          "@drawable/ic_launcher_background"
+        ]
+      },
+      {
+        "path": "app/src/main/res/drawable/ic_launcher_foreground.xml",
+        "description": "Aria launcher foreground vector accent",
+        "substrings": [
+          "#91F5CF"
+        ]
+      },
+      {
+        "path": "app/src/main/res/drawable/ic_launcher_background.xml",
+        "description": "Aria launcher background color",
+        "substrings": [
+          "#0B2325"
+        ]
+      },
+      {
+        "path": "app/src/main/java/com/music/bitchord/data/AppUpdateChecker.kt",
+        "description": "Fork release repository and dev package update guard",
+        "substrings": [
+          "RELEASE_REPO = \"fiveclankers/BitChord\"",
+          "BuildConfig.APPLICATION_ID == \"com.dev.bitchord\""
+        ]
+      },
+      {
+        "path": "scripts/stage-aria.sh",
+        "description": "Pinned Aria signing certificate and package check",
+        "substrings": [
+          "85c203f00e3475c8799bd302c335aec272242676a2f6fb03ecffd0873b78f9c1",
+          "io.github.fiveclankers.aria"
+        ]
+      },
+      {
+        "path": ".github/workflows/fork-release.yml",
+        "description": "Fork release repository guard",
+        "substrings": [
+          "fiveclankers/BitChord"
+        ]
+      }
+    ],
+    "file_not_contains": [
+      {
+        "path": "app/src/main/java/com/music/bitchord/data/AppUpdateChecker.kt",
+        "description": "Must not point update checker at upstream repository",
+        "substrings": [
+          "RELEASE_REPO = \"TeamBitChord/BitChord\""
+        ]
+      }
+    ],
+    "android_app_name": {
+      "default_path": "app/src/main/res/values/strings.xml",
+      "expected": "Aria"
+    }
+  }
+}
