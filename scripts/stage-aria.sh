@@ -9,8 +9,9 @@ signer=85c203f00e3475c8799bd302c335aec272242676a2f6fb03ecffd0873b78f9c1
 res=app/src/main/res
 grep -Fq 'android:icon="@mipmap/ic_launcher"' app/src/main/AndroidManifest.xml
 grep -Fq '@drawable/ic_launcher_foreground' "$res/mipmap-anydpi/ic_launcher.xml"
-grep -Fq '#91F5CF' "$res/drawable/ic_launcher_foreground.xml"
-grep -Fq '#0B2325' "$res/drawable/ic_launcher_background.xml"
+grep -Fq '@drawable/ic_launcher_aria' "$res/drawable/ic_launcher_foreground.xml"
+test -s "$res/drawable-nodpi/ic_launcher_aria.png"
+grep -Fq '#120F20' "$res/drawable/ic_launcher_background.xml"
 grep -Fq 'RELEASE_REPO = "fiveclankers/BitChord"' app/src/main/java/com/music/bitchord/data/AppUpdateChecker.kt
 mkdir dist
 for abi in arm64-v8a armeabi-v7a x86_64 universal; do

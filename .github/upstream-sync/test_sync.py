@@ -211,8 +211,8 @@ def seed_minimal_bitchord_tree(root: Path) -> None:
                 "<adaptive-icon><background android:drawable=\"@drawable/ic_launcher_background\" />"
                 "<foreground android:drawable=\"@drawable/ic_launcher_foreground\" /></adaptive-icon>\n"
             ),
-            "app/src/main/res/drawable/ic_launcher_foreground.xml": '<vector color="#91F5CF" />\n',
-            "app/src/main/res/drawable/ic_launcher_background.xml": '<shape color="#0B2325" />\n',
+            "app/src/main/res/drawable/ic_launcher_foreground.xml": '<bitmap android:src="@drawable/ic_launcher_aria" />\n',
+            "app/src/main/res/drawable/ic_launcher_background.xml": '<shape color="#120F20" />\n',
             "app/src/main/res/values/strings.xml": '<resources><string name="app_name">Aria</string></resources>\n',
             "app/src/main/res/values-de/strings.xml": '<resources><string name="app_name">Aria</string></resources>\n',
             "app/src/main/java/com/music/bitchord/data/AppUpdateChecker.kt": (
