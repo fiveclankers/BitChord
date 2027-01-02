@@ -829,4 +829,27 @@ class PlaybackScrobbleTrackerTest {
         assertNull(fail2.submitLastFm) // Already submitted directly!
         assertNotNull(fail2.submitListenBrainz) // Fallback for deferred ListenBrainz only!
     }
+
+    @Test
+    fun handoffDuringServerSubmitReservesDeferredServicesAndRejectsStaleTrack() {
+        var elapsed = 0L
+        val owner = PlaybackScrobbleTracker({ elapsed }, { 1_700_000_000_000L + elapsed })
+        val cfg = allEnabled(navidromeExternal = true)
+        val track = song(id = "navidrome:77")
+        owner.onIsPlayingChanged(true, track, 240_000L, 0L, false, "77", cfg)
+        elapsed = 121_000L
+        val sending = requireNotNull(owner.onTick(240_000L, false, "77", cfg).submitNavidrome)
+        assertNull(owner.exportHandoff("navidrome:78", setOf("navidrome:78")))
+        val handoff = requireNotNull(owner.exportHandoff("other-id", setOf(track.videoId)))
+        assertTrue(handoff.credited.containsAll(listOf("lastfm", "listenbrainz", "navidrome")))
+        owner.onRemoteOwnershipChanged(true)
+        val peer = PlaybackScrobbleTracker({ elapsed }, { 1_700_000_000_000L + elapsed })
+        peer.stageHandoff(setOf(track.videoId), handoff)
+        val resumed = peer.onIsPlayingChanged(true, track, 240_000L, elapsed, false, null, allEnabled())
+        assertNull(resumed.submitLastFm)
+        assertNull(resumed.submitListenBrainz)
+        val retry = owner.onNavidromeSubmitResult(sending, succeeded = false, config = cfg)
+        assertNotNull(retry.submitLastFm)
+        assertNotNull(retry.submitListenBrainz)
+    }
 }

@@ -221,14 +221,17 @@ class PlaybackScrobbleTracker(
             val activeIds = buildSet {
                 add(current.song.videoId)
                 current.navidromeSongId?.takeIf { it.isNotBlank() }?.let { add("navidrome:$it") }
-                aliasIds.forEach { if (it.isNotBlank()) add(it) }
             }
-            if (expectedMediaId !in activeIds) return null
+            // The caller supplies aliases of the requested item, including the requested
+            // id itself. Adding those ids to activeIds would match every queue transition.
+            if (expectedMediaId !in activeIds && aliasIds.none { it in activeIds }) return null
         }
         val listenedMs = current.listenedMs(elapsedClockMs()).coerceAtLeast(0L)
         val credited = linkedSetOf<String>()
-        if (current.lastFmSubmitted) credited += SERVICE_LASTFM
-        if (current.listenBrainzSubmitted) credited += SERVICE_LISTENBRAINZ
+        // The outgoing device owns an in-flight server submission, including any
+        // direct retry if it fails. Its peer must not submit those services again.
+        if (current.lastFmSubmitted || current.lastFmDeferredToNavidrome) credited += SERVICE_LASTFM
+        if (current.listenBrainzSubmitted || current.listenBrainzDeferredToNavidrome) credited += SERVICE_LISTENBRAINZ
         if (current.resonanceSubmitted) credited += SERVICE_RESONANCE
         if (current.navidromeConfirmed || current.navidromeAttempted) credited += SERVICE_NAVIDROME
         current.extraCreditedSlugs.mapNotNullTo(credited, ::sanitizeServiceSlug)

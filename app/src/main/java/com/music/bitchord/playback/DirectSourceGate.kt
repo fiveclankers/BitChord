@@ -270,12 +270,13 @@ object DirectSourceGate {
      * Called only once the YouTube URL is in hand, because that walk is what
      * sets the bitrate a candidate has to beat.
      */
-    fun startedOnYouTube(videoId: String, target: TrackMatcher.Target) {
+    fun startedOnYouTube(videoId: String, target: TrackMatcher.Target, isrc: String? = null) {
         val pending = QualityUpgrade.settledForLess(
             mediaId = videoId,
             target = target,
             inFlight = stillLooking(videoId),
-            playing = NerdStats.pickedBitrateKbps(videoId)?.let { StreamFormat(kbps = it) },
+            playing = youtubeOpusFloor(NerdStats.pickedBitrateKbps(videoId)),
+            isrc = isrc,
         )
         if (!pending) NerdStats.onLosslessRaceEnd(videoId)
     }

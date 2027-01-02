@@ -114,6 +114,19 @@ internal fun resolveQueueRepeatMode(previous: Int, controller: Int, confirmed: I
     return if (timelineMatches) confirmed else previous
 }
 
+/**
+ * Resolves the active track duration for UI and seeking: prefers the controller's
+ * timeline duration when available, falling back to the in-process session's live
+ * duration so remote speakers (Connect PC / Cast / Watch) over an idle local
+ * ExoPlayer never collapse to `0:00 / -0:00`.
+ */
+internal fun resolvePlaybackDurationMs(
+    controllerDurationMs: Long,
+    sessionDurationMs: Long?,
+): Long = controllerDurationMs.takeIf { it > 0L }
+    ?: sessionDurationMs?.takeIf { it > 0L }
+    ?: 0L
+
 /** Binds to [PlaybackService] for the lifetime of the composition. */
 @Composable
 fun rememberMediaController(): MediaController? {
@@ -494,14 +507,20 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
             }
             // Synced here too, so seeking while paused or buffering still moves
             // the scrubber (the poll loop only runs on play).
+            val liveSession = StableSessionPlayer.running
             val playing = player.isPlaying
             val index = player.currentMediaItemIndex
             val (queueRepeat, queuePending) = queuePresentation(index)
-            position.report(player.currentPosition.coerceAtLeast(0L), isPlaying = playing)
+            val livePosition = (liveSession?.currentPosition ?: player.currentPosition).coerceAtLeast(0L)
+            val resolvedDuration = resolvePlaybackDurationMs(
+                controllerDurationMs = player.duration,
+                sessionDurationMs = liveSession?.liveDurationMs,
+            )
+            position.report(livePosition, isPlaying = playing)
             state = state.copy(
                 song = item?.toSong(),
                 isPlaying = playing,
-                durationMs = player.duration.coerceAtLeast(0L),
+                durationMs = resolvedDuration,
                 error = error,
                 isLoading = player.playbackState == Player.STATE_BUFFERING,
                 repeatMode = player.repeatMode,
@@ -604,9 +623,13 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
         while (controller != null && state.isPlaying && foreground) {
             // The service's own reading when it runs here: in a car the session shows controllers
             // a steadied position, and this estimate drifted from the song with it.
-            val live = StableSessionPlayer.running?.currentPosition ?: controller.currentPosition
+            val liveSession = StableSessionPlayer.running
+            val live = liveSession?.currentPosition ?: controller.currentPosition
             position.report(live.coerceAtLeast(0L), isPlaying = controller.isPlaying)
-            val duration = controller.duration.coerceAtLeast(0L)
+            val duration = resolvePlaybackDurationMs(
+                controllerDurationMs = controller.duration,
+                sessionDurationMs = liveSession?.liveDurationMs,
+            )
             if (duration != state.durationMs) state = state.copy(durationMs = duration)
             delay(500)
         }

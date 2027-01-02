@@ -371,11 +371,37 @@ internal fun PlaybackQualityLabel(
     isLoading: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val desktop by PlayerPlatform.host.desktopStream.collectAsStateWithLifecycle()
+    desktop?.let {
+        Text(
+            text = it.label,
+            style = MaterialTheme.typography.labelMedium,
+            color = Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = modifier,
+        )
+        return
+    }
     val wifiQuality by PlayerSettings.audioQualityWifi.collectAsStateWithLifecycle()
     val cellularQuality by PlayerSettings.audioQualityCellular.collectAsStateWithLifecycle()
     val metered by PlayerSettings.meteredConnection.collectAsStateWithLifecycle()
     val ceilingOverride by PlayerSettings.streamCeilingOverride.collectAsStateWithLifecycle()
     val nerdStats by NerdStats.current.collectAsStateWithLifecycle()
+    // A transferred Apple catalog item retains its original id even when
+    // the phone has matched a different provider. Show what is actually audible.
+    val local = nerdStats?.takeIf { it.mediaId == song.videoId }
+    if (song.videoId.startsWith("apple:") && !local?.sourceName.isNullOrBlank()) {
+        Text(
+            text = listOfNotNull(local?.sourceName, NerdStats.codecLabel(local?.mimeType)).joinToString(" · "),
+            style = MaterialTheme.typography.labelMedium,
+            color = Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = modifier,
+        )
+        return
+    }
     // Whether this playback session is even asking for a lossless stream — the
     // same computation SourceResolver.requestForNow() makes, mirrored here so
     // "Loading lossless" only appears when a lossless fetch is actually in
@@ -395,7 +421,7 @@ internal fun PlaybackQualityLabel(
         isLoading = isLoading,
         stillRacing = song.videoId in racingLossless,
         losslessRequested = effectiveQuality == AudioQuality.LOSSLESS,
-        nerdStats = nerdStats,
+        nerdStats = nerdStats?.takeIf { it.mediaId == null || it.mediaId == song.videoId },
         modifier = modifier,
     )
 }
@@ -428,6 +454,12 @@ internal fun SleeveNerdStats(
  */
 @Composable
 private fun NerdStatsLines(song: Song) {
+    val desktop by PlayerPlatform.host.desktopStream.collectAsStateWithLifecycle()
+    desktop?.let {
+        Text(listOf(it.name, it.label).distinct().joinToString(" · "), color = Color.White,
+            maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+        return
+    }
     val nerdStats by NerdStats.current.collectAsStateWithLifecycle()
     val smartFadeOn by PlayerSettings.smartFadeEnabled.collectAsStateWithLifecycle()
     val smartAnalysis by PlayerSettings.smartAnalysis.collectAsStateWithLifecycle()
@@ -460,7 +492,7 @@ private fun NerdStatsLines(song: Song) {
         ),
     )
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        nerdStats?.describe()?.let { stats ->
+        nerdStats?.takeIf { it.mediaId == null || it.mediaId == song.videoId }?.describe()?.let { stats ->
             Text(
                 text = stats,
                 style = nerdStyle,

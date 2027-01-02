@@ -4,6 +4,9 @@ import android.net.Uri
 import android.util.Log
 import com.music.bitchord.data.TrackLog
 import com.music.bitchord.data.NerdStats
+import com.music.bitchord.data.navidrome.NavidromeConfig
+import com.music.bitchord.data.navidrome.NavidromeProbe
+import com.music.bitchord.data.navidrome.ProbeState
 import com.music.bitchord.data.sources.SourceResolver
 import com.music.bitchord.data.sources.SourceStream
 import com.music.bitchord.data.sources.StreamFormat
@@ -54,6 +57,9 @@ object QualityUpgrade {
     const val MARKER = "q"
     private const val UPGRADED = "hifi"
 
+    /** Sentinel [SourceStream.sourceConfigId] identifying a Navidrome upgrade stream. */
+    const val NAVIDROME_SOURCE_ID = "__navidrome__"
+
     /** What a revert tags its rendition with — see [Song.toDirectYouTubeMediaItem]. */
     private const val ORIGINAL = "original"
 
@@ -87,6 +93,8 @@ object QualityUpgrade {
          * twice for a rejection it already gave the first time.
          */
         val servedBy: String? = null,
+        /** Optional ISRC carried on the playback URI for Navidrome exact matching. */
+        val isrc: String? = null,
     )
 
     private val pending = ConcurrentHashMap<String, Pending>()
@@ -102,6 +110,24 @@ object QualityUpgrade {
      */
     private val followUps = ConcurrentHashMap<String, Pending>()
     private val forced = ConcurrentHashMap<String, SourceStream>()
+    private val verifiedAlignments = ConcurrentHashMap<String, MusicVideoAudioSync.Alignment>()
+    private val shelvedAlignments = ConcurrentHashMap<String, MusicVideoAudioSync.Alignment>()
+
+    fun canUpgradeWithNavidrome(): Boolean =
+        NavidromeConfig.isConfigured() &&
+            NavidromeConfig.enabled.value &&
+            NavidromeConfig.preferOwnedOnYouTube.value &&
+            NavidromeProbe.status.value.state != ProbeState.OFFLINE
+
+    fun canUpgradeMedia(isVideo: Boolean = false): Boolean =
+        canUpgradeWithNavidrome() ||
+            if (isVideo) SourceResolver.canUpgradeVideoAudio() else SourceResolver.canSubstituteForYouTube()
+
+    internal fun isEligibleVideoTarget(title: String, artist: String): Boolean =
+        title.isNotBlank() && artist.isNotBlank() && !MusicVideoAudioSync.isUnsafeVideoTitle(title)
+
+    fun verifiedAlignmentFor(mediaId: String): MusicVideoAudioSync.Alignment? =
+        verifiedAlignments[mediaId] ?: shelvedAlignments[mediaId]
 
     internal fun needsLosslessFollowUp(format: StreamFormat): Boolean =
         SourceResolver.requestForNow() is StreamRequest.Lossless &&
@@ -155,6 +181,7 @@ object QualityUpgrade {
     /** Keeps a proved-but-unused upgrade for [mediaId] against a return visit. */
     fun shelve(mediaId: String, stream: SourceStream) {
         shelved[mediaId] = stream
+        verifiedAlignments[mediaId]?.let { shelvedAlignments[mediaId] = it }
         // The answer was yes. Recording it as a settled question is what would
         // stop [couldStillUpgrade] ever offering the track again.
         asked -= mediaId
@@ -173,6 +200,7 @@ object QualityUpgrade {
      */
     fun unshelve(mediaId: String) {
         shelved.remove(mediaId)
+        shelvedAlignments.remove(mediaId)
     }
 
     /**
@@ -199,21 +227,25 @@ object QualityUpgrade {
         inFlight: Deferred<SourceStream?>? = null,
         playing: StreamFormat? = null,
         servedBy: String? = null,
+        isrc: String? = null,
     ): Boolean {
         // Not gated on the request being lossless. A source ranked above
-        // YouTube can be worth swapping to on bitrate alone — see
-        // [SourceResolver.worthSwapping] — and requiring lossless here meant a
-        // lookup that was still running got cancelled outright the moment
-        // YouTube won the race, so a 320kbps source never finished and never
-        // played. [SourceResolver.upgradeFor] applies the real quality bar.
-        if (target.title.isBlank() || target.isVideo ||
+        // YouTube (or Navidrome) can be worth swapping to on bitrate alone — see
+        // [SourceResolver.worthSwapping] — and music videos are eligible too
+        // once acoustic sync proves the matched recording aligns with the picture.
+        val targetEligible = if (target.isVideo) {
+            isEligibleVideoTarget(target.title, target.artist)
+        } else {
+            target.title.isNotBlank()
+        }
+        if (!targetEligible ||
             mediaId in refused ||
-            !SourceResolver.canSubstituteForYouTube()
+            !canUpgradeMedia(target.isVideo)
         ) {
             inFlight?.cancel()
             return false
         }
-        pending[mediaId] = Pending(target, inFlight, playing, servedBy)
+        pending[mediaId] = Pending(target, inFlight, playing, servedBy, isrc)
         NerdStats.onLosslessRaceStart(mediaId)
         TrackLog.d(
             TAG,
@@ -277,26 +309,51 @@ object QualityUpgrade {
      * entry and the settings; nothing here touches the network.
      */
     fun couldStillUpgrade(mediaId: String, uri: Uri?): Boolean {
-        if (uri == null || uri.getQueryParameter("v") == null ||
-            uri.getQueryParameter("m") == "1"
-        ) return false
+        if (uri == null) return false
+        val isVideo = uri.getQueryParameter("m") == "1"
+        return canUpgradeCandidate(
+            mediaId = mediaId,
+            hasVideoId = uri.getQueryParameter("v") != null,
+            isVideo = isVideo,
+            title = uri.getQueryParameter("n").orEmpty(),
+            artist = uri.getQueryParameter("a").orEmpty(),
+            rendition = uri.getQueryParameter(MARKER),
+            directSourceActive = DirectSourceGate.isActive(),
+            streamChoiceIsYouTube = StreamChoice.isYouTube(mediaId),
+            sourcesCanUpgrade = canUpgradeMedia(isVideo),
+        )
+    }
+
+    /**
+     * Pure decision boundary behind [couldStillUpgrade], directly unit-testable
+     * without Android [Uri] stubs or a populated [SourceRegistry].
+     */
+    internal fun canUpgradeCandidate(
+        mediaId: String,
+        hasVideoId: Boolean,
+        isVideo: Boolean,
+        title: String,
+        artist: String,
+        rendition: String?,
+        directSourceActive: Boolean,
+        streamChoiceIsYouTube: Boolean,
+        sourcesCanUpgrade: Boolean,
+    ): Boolean {
+        if (!hasVideoId) return false
+        if (isVideo && !isEligibleVideoTarget(title, artist)) return false
         // Already upgraded: this *is* the better copy. Except when the listener
         // has asked by hand, where the marker is on a *reverted* item and
         // saying "this is the copy that was chosen" is the very thing being
         // overruled — see [askByHand].
-        if (mediaId !in handAsked && uri.getQueryParameter(MARKER) != null) return false
+        if (mediaId !in handAsked && rendition != null) return false
         if (mediaId in asked || mediaId in refused || pending.containsKey(mediaId)) return false
-        // Direct Source Stream never swaps an addon's answer on its own. A track
-        // it had to start on YouTube is still looked for, as it is with the
-        // setting off. Asking by hand always works: that is the listener
-        // overruling the copy, not a background hunt.
-        if (mediaId !in handAsked && DirectSourceGate.isActive() && !StreamChoice.isYouTube(mediaId)) {
+        // Direct Source Stream never swaps an addon's answer on its own for ordinary
+        // audio. Music videos bypass Direct Source lookup on purpose so they always
+        // start on YouTube and go through acoustic sync verification here.
+        if (mediaId !in handAsked && !isVideo && directSourceActive && !streamChoiceIsYouTube) {
             return false
         }
-        // Same widening as [settledForLess]: a track playing off the cache is
-        // worth a second look whenever anything outranks YouTube, not only
-        // when lossless was asked for.
-        return SourceResolver.canSubstituteForYouTube()
+        return sourcesCanUpgrade
     }
 
     /**
@@ -356,6 +413,7 @@ object QualityUpgrade {
         target: TrackMatcher.Target,
         playingMime: String?,
         playing: StreamFormat?,
+        isrc: String? = null,
     ): Boolean {
         if (!couldStillUpgrade(mediaId, uri)) return false
         // [asked] is set only on the two *verdicts* below, not on adoption.
@@ -383,11 +441,11 @@ object QualityUpgrade {
             )
             return false
         }
-        if (target.title.isBlank()) {
+        if (target.title.isBlank() || (target.isVideo && !isEligibleVideoTarget(target.title, target.artist))) {
             asked += mediaId
             return false
         }
-        pending[mediaId] = Pending(target, inFlight = null, playing = playing)
+        pending[mediaId] = Pending(target, inFlight = null, playing = playing, isrc = isrc)
         NerdStats.onLosslessRaceStart(mediaId)
         TrackLog.d(
             TAG,
@@ -436,7 +494,12 @@ object QualityUpgrade {
         }
     }
 
-    suspend fun lookAgain(mediaId: String, playingDurationSec: Int?): SourceStream? {
+    suspend fun lookAgain(
+        mediaId: String,
+        playingDurationSec: Int?,
+        navidromeLookup: (suspend (target: TrackMatcher.Target, isrc: String?, playing: StreamFormat?) -> SourceStream?)? = null,
+        verifyVideoStream: (suspend (target: TrackMatcher.Target, playingDurationSec: Int?, candidate: SourceStream) -> MusicVideoAudioSync.Alignment?)? = null,
+    ): SourceStream? {
         val waiting = pending[mediaId] ?: return null
         var found: SourceStream? = null
         /**
@@ -445,9 +508,14 @@ object QualityUpgrade {
          * [asked] is allowed to mean.
          */
         var answered = false
+        val isVideo = waiting.target.isVideo
         val expectedSec = waiting.target.durationSec
-        val effectiveDurationSec = effectiveTargetDuration(expectedSec, playingDurationSec)
-        if (expectedSec != null && playingDurationSec != null &&
+        val effectiveDurationSec = if (isVideo) {
+            playingDurationSec ?: expectedSec
+        } else {
+            effectiveTargetDuration(expectedSec, playingDurationSec)
+        }
+        if (!isVideo && expectedSec != null && playingDurationSec != null &&
             TrackMatcher.isSevereMismatch(expectedSec, playingDurationSec)
         ) {
             TrackLog.w(
@@ -457,31 +525,65 @@ object QualityUpgrade {
             )
         }
         return try {
+            val lookupTarget = waiting.target.copy(durationSec = effectiveDurationSec)
+            if (isVideo) {
+                // Music video audio upgrades ALWAYS require acoustic sync verification
+                // before taking over from YouTube's video audio. Try Navidrome first
+                // (owned library), then configured addons if Navidrome missed or failed sync.
+                if (waiting.servedBy != NAVIDROME_SOURCE_ID && navidromeLookup != null) {
+                    val nav = navidromeLookup(lookupTarget, waiting.isrc, waiting.playing)
+                    if (nav != null && SourceResolver.worthSwapping(nav.format, waiting.playing)) {
+                        val alignment = verifyVideoStream?.invoke(lookupTarget, effectiveDurationSec, nav)
+                        if (alignment != null) {
+                            verifiedAlignments[mediaId] = alignment
+                            found = nav
+                            answered = true
+                            return nav
+                        }
+                    }
+                }
+                val addon = SourceResolver.upgradeFor(
+                    lookupTarget,
+                    playing = waiting.playing,
+                    servedBy = waiting.servedBy,
+                )
+                if (addon != null) {
+                    val alignment = verifyVideoStream?.invoke(lookupTarget, effectiveDurationSec, addon)
+                    if (alignment != null) {
+                        verifiedAlignments[mediaId] = alignment
+                        found = addon
+                        answered = true
+                        return addon
+                    }
+                }
+                answered = true
+                return null
+            }
+
+            // Ordinary audio: check Navidrome first if this track started on cached/prefetched
+            // YouTube Opus (e.g. from Mixes read-ahead or an earlier offline probe).
+            if (waiting.servedBy != NAVIDROME_SOURCE_ID && navidromeLookup != null) {
+                val nav = navidromeLookup(lookupTarget, waiting.isrc, waiting.playing)
+                val slack = SourceResolver.upgradeSlackSec()
+                if (nav != null &&
+                    SourceResolver.sameRecordingAs(nav.durationSec, effectiveDurationSec, slack) &&
+                    SourceResolver.worthSwapping(nav.format, waiting.playing)
+                ) {
+                    found = nav
+                    answered = true
+                    return nav
+                }
+            }
+
             // The lookup that was still running when the fallback won the race
             // gets first refusal: what it returns is the stream that would
             // have played with no seam at all had it been a few seconds
             // quicker.
-            //
-            // It is not taken on trust, though, and the reason is the whole
-            // difference between where it was going to be used and where it is
-            // used now. The live path's match is made against a runtime
-            // *claimed* by whoever queued the track, and where nothing in the
-            // results agrees with that runtime, [SourceResolver.preferred]
-            // lets the title and artist decide alone — correctly, for picking
-            // what to play from the start. Cutting into a track already
-            // playing is a stricter question, and it gets the stricter test
-            // that [SourceResolver.upgradeFor] applies to its own candidates,
-            // against the length the decoder is reporting. Measured here, the
-            // difference was a 189-second cut swapped into a 163-second song,
-            // which played for five seconds of silence and was then put back.
             waiting.inFlight?.let { lookup ->
                 val late = runCatching { lookup.await() }.getOrNull()
                 val slack = SourceResolver.upgradeSlackSec()
                 val sameLength = late != null &&
                     SourceResolver.sameRecordingAs(late.durationSec, effectiveDurationSec, slack)
-                // The live lookup logs "substituted … at <format>" on finding
-                // this, so a refusal that said nothing read as a swap that had
-                // happened. Named, with both runtimes and the bar between them.
                 if (late != null && !sameLength) {
                     TrackLog.d(
                         TAG,
@@ -497,7 +599,7 @@ object QualityUpgrade {
                     found = late
                     if (needsLosslessFollowUp(late.format)) {
                         followUps[mediaId] = waiting.copy(
-                            target = waiting.target.copy(durationSec = effectiveDurationSec),
+                            target = lookupTarget,
                             inFlight = null,
                             playing = late.format,
                             servedBy = late.sourceConfigId,
@@ -512,14 +614,14 @@ object QualityUpgrade {
             // what the live path could not afford to do. The source already
             // serving the track is left out — see [SourceResolver.upgradeFor].
             SourceResolver.upgradeFor(
-                waiting.target.copy(durationSec = effectiveDurationSec),
+                lookupTarget,
                 playing = waiting.playing,
                 servedBy = waiting.servedBy,
             ).also {
                 found = it
                 if (it != null && needsLosslessFollowUp(it.format)) {
                     followUps[mediaId] = waiting.copy(
-                        target = waiting.target.copy(durationSec = effectiveDurationSec),
+                        target = lookupTarget,
                         inFlight = null,
                         playing = it.format,
                         servedBy = it.sourceConfigId,
@@ -529,34 +631,9 @@ object QualityUpgrade {
             }
         } finally {
             if (answered) {
-                // The question has now been asked, whatever the answer. Leaving
-                // it pending would re-run the whole search on every pause and
-                // resume, and leaving it out of [asked] would let
-                // [adoptUnresolved] offer the same track again at the next
-                // progress sample.
                 pending.remove(mediaId)
                 asked += mediaId
             }
-            // Otherwise the search was cancelled — the queue moved on while it
-            // was still running — and *nothing was learned*. The track is left
-            // exactly as it was found: still pending, still worth asking about
-            // if the listener comes back to it.
-            //
-            // It was not, and that was the single biggest hole in this feature.
-            // Two seconds on another track was enough to record a search that
-            // never finished as a settled "nothing better exists", and the
-            // track then played on at its original bitrate for the rest of the
-            // session with no badge, no search and no way back:
-            //
-            // ```
-            //   21:36:44  'double take' … looking for a better copy
-            //   21:36:46  TIMING track selected: e-9zmBhCfmk
-            //   21:36:48  TIMING track selected: IYOfGK5Zos4   ← and nothing
-            // ```
-            //
-            // Only a *no* ends the race here. A yes leaves the badge up for
-            // the caller to close out when the swap it describes has actually
-            // happened — see this function's own documentation.
             if (found == null) NerdStats.onLosslessRaceEnd(mediaId)
         }
     }
@@ -666,6 +743,8 @@ object QualityUpgrade {
         followUps.remove(mediaId)?.inFlight?.cancel()
         forced.remove(mediaId)
         shelved.remove(mediaId)
+        verifiedAlignments.remove(mediaId)
+        shelvedAlignments.remove(mediaId)
         auditioning -= mediaId
         // A request made by hand is about the track the listener was listening
         // to. Once the queue has moved off it there is nothing left to honour,
@@ -760,6 +839,7 @@ object QualityUpgrade {
         (pending.keys + followUps.keys + forced.keys + shelved.keys + auditioning).forEach(::forget)
         asked.clear()
         refused.clear()
+        MusicVideoAudioSync.clearSessionCache()
     }
 
     /**

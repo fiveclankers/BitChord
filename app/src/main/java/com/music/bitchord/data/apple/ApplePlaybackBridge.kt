@@ -4,6 +4,7 @@ import com.music.bitchord.connect.isAppleTrackId
 import com.music.bitchord.connect.isYoutubeTrackId
 import com.music.bitchord.data.navidrome.NavidromeStreamPlan
 import com.music.bitchord.data.sources.StreamFormat
+import com.music.bitchord.data.sources.SourceStream
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,7 +29,7 @@ data class AppleRouteTelemetry(
  * 2. Optional `isrc` for any portable track id (used for Navidrome ISRC matching
  *    and forwarded back over Connect).
  * 3. Pinned local stream renditions for `bitchord://apple` items so mid-song seeks
- *    keep the exact same Navidrome or YouTube stream instead of switching containers.
+ *    keep the exact same Navidrome, add-on or YouTube stream instead of switching containers.
  */
 object ApplePlaybackBridge {
 
@@ -37,6 +38,8 @@ object ApplePlaybackBridge {
             val plan: NavidromeStreamPlan,
             val songId: String,
         ) : PinnedRendition
+
+        data class Addon(val stream: SourceStream, val name: String) : PinnedRendition
 
         data class YouTubeFallback(
             val url: String,
@@ -95,6 +98,12 @@ object ApplePlaybackBridge {
             navidromeResolvedMediaIds.firstOrNull { it != mediaId }?.let(navidromeResolvedMediaIds::remove)
         }
         navidromeResolvedMediaIds.add(mediaId)
+    }
+
+    fun pinAddon(mediaId: String, stream: SourceStream, name: String) {
+        evictIfNeeded(pinnedRenditions, mediaId)
+        pinnedRenditions[mediaId] = PinnedRendition.Addon(stream, name)
+        navidromeResolvedMediaIds.remove(mediaId)
     }
 
     fun pinYouTubeFallback(

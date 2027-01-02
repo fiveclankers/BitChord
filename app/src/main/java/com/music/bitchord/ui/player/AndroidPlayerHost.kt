@@ -1,8 +1,8 @@
 package com.music.bitchord.ui.player
 
 import com.music.bitchord.wear.WearBridge
+import com.music.bitchord.connect.ConnectSessionPolicy
 import com.music.bitchord.connect.LanConnect
-import com.music.bitchord.connect.isAppleTrackId
 import com.music.bitchord.data.apple.AppleMusicConfig
 import android.content.Context
 import android.database.ContentObserver
@@ -199,24 +199,43 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         if (CastController.state.value.casting) CastController.disconnect(resumeHere = true)
         AudioRouting.select(id)
         WearBridge.leaveWatchOutput()
-        LanConnect.leavePeer(resumeHere = true)
+        if (LanConnect.speakerPeer.value != null) LanConnect.leavePeer(resumeHere = true)
     }
+
+    override val desktopStream by lazy {
+        combine(LanConnect.speakerPeer, LanConnect.peers) { id, peers ->
+            id?.let {
+                val peer = peers.firstOrNull { it.id == id }
+                val state = peer?.state?.takeIf { it.active }
+                DesktopStream(peer?.name ?: "PC", state?.source, state?.quality)
+            }
+        }.stateIn(scope, SharingStarted.Eagerly, null)
+    }
+
+    override val connectIndependentMode: StateFlow<Boolean>
+        get() = LanConnect.independentMode
 
     override val connectOutputs: StateFlow<List<ConnectOutputUi>> by lazy {
         combine(
             LanConnect.peers,
             LanConnect.speakerPeer,
             AppleMusicConfig.pairedSonoraEnabled,
-        ) { peers, speaker, applePaired ->
+            LanConnect.independentMode,
+        ) { peers, speaker, applePaired, _ ->
             peers.map { peer ->
                 val isActive = peer.id == speaker
                 val peerTrack = peer.state?.takeIf { it.active }?.track
-                val playingApple = peerTrack?.id?.let(::isAppleTrackId) == true
+                val canRejoin = !isActive && ConnectSessionPolicy.isAttachableDesktopState(peer.state)
+                val playingApple = peer.state?.source == "Apple Music"
                 val detail = when {
                     isActive && playingApple -> "Playing Apple Music · audio on ${peer.name}"
                     isActive -> "Playing on ${peer.name} (desktop audio)"
-                    peerTrack != null && peer.state?.playing == true && playingApple ->
-                        "Playing ${peerTrack.title} · Apple Music on ${peer.name}"
+                    canRejoin && peerTrack != null && peer.state?.playing == true && playingApple ->
+                        "Playing ${peerTrack.title} · Apple Music · tap to control"
+                    canRejoin && peerTrack != null && peer.state?.playing == true ->
+                        "Playing ${peerTrack.title} · tap to control"
+                    canRejoin && peerTrack != null ->
+                        "Paused · ${peerTrack.title} · tap to control"
                     applePaired -> "Audio plays on ${peer.name} · uses Sonora's desktop source"
                     else -> null
                 }
@@ -227,12 +246,22 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
                     active = isActive,
                     playing = peer.state?.takeIf { it.active && it.playing && !isActive }?.track?.title,
                     detail = detail,
+                    canRejoin = canRejoin,
+                    canTransfer = !isActive,
                 )
             }
         }.stateIn(scope, SharingStarted.Eagerly, emptyList())
     }
 
     override fun selectConnectOutput(id: String) = LanConnect.selectPeer(id)
+
+    override fun rejoinConnectOutput(id: String) = LanConnect.followPeerExplicit(id)
+
+    override fun transferToConnectOutput(id: String) = LanConnect.transferToPeer(id)
+
+    override fun setConnectIndependentMode(enabled: Boolean) {
+        if (enabled) LanConnect.enterIndependentMode() else LanConnect.exitIndependentMode()
+    }
 
     @Volatile
     internal var openConnectHandler: (() -> Unit)? = null

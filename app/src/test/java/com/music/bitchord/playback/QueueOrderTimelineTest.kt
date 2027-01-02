@@ -5,6 +5,9 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class QueueOrderTimelineTest {
@@ -130,5 +133,47 @@ class QueueOrderTimelineTest {
         assertEquals(180_000_000L, shown.getWindow(1, Timeline.Window()).durationUs)
         assertEquals(180_000_000L, shown.getPeriod(1, Timeline.Period()).durationUs)
         assertEquals(C.TIME_UNSET, shown.getWindow(2, Timeline.Window()).durationUs)
+    }
+
+    @Test
+    fun `remote speaker duration and seekability override idle placeholder current window`() {
+        val idleExo = LoadingTimeline(prepared = emptySet())
+        val withoutRemote = QueueOrderTimeline(idleExo, current = 0)
+        val withRemote = QueueOrderTimeline(
+            timeline = idleExo,
+            current = 0,
+            currentDurationUs = 180_000_000L,
+            currentSeekable = true,
+        )
+
+        // Current window exposes the desktop's duration and seekability even while ExoPlayer is idle.
+        val currentWindow = withRemote.getWindow(0, Timeline.Window())
+        assertEquals(180_000_000L, currentWindow.durationUs)
+        assertEquals(180_000L, currentWindow.durationMs)
+        assertTrue(currentWindow.isSeekable)
+        assertFalse(currentWindow.isPlaceholder)
+        assertFalse(currentWindow.isDynamic)
+
+        val currentPeriod = withRemote.getPeriod(0, Timeline.Period())
+        assertEquals(180_000_000L, currentPeriod.durationUs)
+        assertFalse(currentPeriod.isPlaceholder)
+
+        // Upcoming tracks stay hidden placeholders so controllers do not redraw queues on prefetch.
+        val upcomingWindow = withRemote.getWindow(1, Timeline.Window())
+        assertEquals(C.TIME_UNSET, upcomingWindow.durationUs)
+        assertFalse(upcomingWindow.isSeekable)
+        assertTrue(upcomingWindow.isPlaceholder)
+
+        // SimpleBasePlayer diffs timeline equality to notify MediaControllers when duration arrives.
+        assertNotEquals(withoutRemote, withRemote)
+    }
+
+    @Test
+    fun `resolvePlaybackDurationMs falls back to live session duration when controller timeline is unset`() {
+        assertEquals(180_000L, resolvePlaybackDurationMs(C.TIME_UNSET, 180_000L))
+        assertEquals(180_000L, resolvePlaybackDurationMs(0L, 180_000L))
+        assertEquals(213_000L, resolvePlaybackDurationMs(213_000L, 180_000L))
+        assertEquals(0L, resolvePlaybackDurationMs(C.TIME_UNSET, null))
+        assertEquals(0L, resolvePlaybackDurationMs(C.TIME_UNSET, 0L))
     }
 }

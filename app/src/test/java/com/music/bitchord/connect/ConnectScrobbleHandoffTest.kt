@@ -201,4 +201,16 @@ class ConnectScrobbleHandoffTest {
         assertNull(phoneEnd.submitLastFm)
         assertNull(phoneEnd.submitListenBrainz)
     }
+
+    @Test
+    fun desktopEvidenceIsIndependentOfTrackIdentityAndOptionalForOldPeers() {
+        val frame = """{"t":"state","active":true,"playing":true,"track":{"id":"navidrome:77","title":"Test"},"source":"YouTube","quality":"Opus"}"""
+        val state = ConnectProtocol.json.decodeFromString(ConnectMessage.serializer(), frame) as State
+        assertEquals("YouTube", state.source)
+        assertEquals("Opus", state.quality)
+        val legacy = ConnectProtocol.json.decodeFromString(ConnectMessage.serializer(),
+            """{"t":"state","active":true,"playing":true}""") as State
+        assertNull(legacy.quality)
+        assertNull(legacy.source)
+    }
 }

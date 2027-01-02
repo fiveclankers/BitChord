@@ -40,9 +40,9 @@ import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.R
+import com.music.bitchord.connect.ConnectSessionPolicy
 import com.music.bitchord.connect.LanConnect
 import com.music.bitchord.connect.PairedDevice
-import com.music.bitchord.connect.isAppleTrackId
 import com.music.bitchord.data.apple.AppleMusicConfig
 import com.music.bitchord.ui.components.IosSwitch
 import com.music.bitchord.ui.components.PillTextField
@@ -87,6 +87,7 @@ fun ConnectScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) 
     val peers by LanConnect.peers.collectAsStateWithLifecycle()
     val paired by LanConnect.paired.collectAsStateWithLifecycle()
     val speakerPeer by LanConnect.speakerPeer.collectAsStateWithLifecycle()
+    val independentMode by LanConnect.independentMode.collectAsStateWithLifecycle()
     val applePairedEnabled by AppleMusicConfig.pairedSonoraEnabled.collectAsStateWithLifecycle()
     val appleAutoRoute by AppleMusicConfig.autoRouteToSonora.collectAsStateWithLifecycle()
     val applePreferredPeerId by AppleMusicConfig.preferredPeerId.collectAsStateWithLifecycle()
@@ -183,18 +184,48 @@ fun ConnectScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) 
                 paired.forEachIndexed { index, device ->
                     if (index > 0) RowDivider()
                     val peer = peers.firstOrNull { it.id == device.id }
+                    val isControlling = speakerPeer == device.id
+                    val canRejoin = !isControlling && peer != null &&
+                        ConnectSessionPolicy.isAttachableDesktopState(peer.state)
                     PairedRow(
                         device = device,
                         addons = peer?.addons.orEmpty(),
                         subtitle = when {
-                            speakerPeer == device.id -> stringResource(R.string.connect_playing_on, peer?.name ?: device.name)
+                            isControlling -> stringResource(R.string.connect_playing_on, peer?.name ?: device.name)
                             peer != null -> peer.state?.track?.takeIf { peer.state?.active == true }
                                 ?.let { stringResource(R.string.connect_peer_playing, it.title) }
                                 ?: stringResource(R.string.connect_peer_connected)
                             else -> stringResource(R.string.connect_peer_away)
                         },
+                        actionLabel = when {
+                            isControlling -> "Play here"
+                            canRejoin -> "Control"
+                            else -> null
+                        },
+                        onAction = when {
+                            isControlling -> ({ LanConnect.leavePeer(resumeHere = true) })
+                            canRejoin -> ({ LanConnect.followPeerExplicit(device.id) })
+                            else -> null
+                        },
                     )
                 }
+                RowDivider()
+                SettingsRow(
+                    icon = SfIcons.Phone,
+                    title = "Independent playback",
+                    subtitle = "Play different songs on this phone and your PC at the same time",
+                    trailing = {
+                        IosSwitch(
+                            checked = independentMode,
+                            onCheckedChange = { on ->
+                                if (on) LanConnect.enterIndependentMode() else LanConnect.exitIndependentMode()
+                            },
+                        )
+                    },
+                    onClick = {
+                        if (independentMode) LanConnect.exitIndependentMode() else LanConnect.enterIndependentMode()
+                    },
+                )
             }
         }
 
@@ -205,7 +236,7 @@ fun ConnectScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) 
             pairedSonoraEnabled = true,
             preferredPeerId = applePreferredPeerId,
         )?.let { targetId -> peers.firstOrNull { it.id == targetId } }
-        val activeTrackIsApple = activeSpeakerPeer?.state?.track?.id?.let(::isAppleTrackId) == true
+        val activeTrackIsApple = activeSpeakerPeer?.state?.source == "Apple Music"
 
         SettingsGroup(
             header = stringResource(R.string.apple_music_sonora_header),
@@ -285,7 +316,7 @@ fun ConnectScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) 
                         }
                         targetSonoraPeer != null -> {
                             {
-                                TextButton(onClick = { LanConnect.selectPeer(targetSonoraPeer.id) }) {
+                                TextButton(onClick = { LanConnect.transferToPeer(targetSonoraPeer.id) }) {
                                     Text(stringResource(R.string.apple_music_sonora_play_on_pc))
                                 }
                             }
@@ -431,15 +462,28 @@ fun ConnectScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) 
 private const val PC_APP_URL = "https://github.com/fiveclankers/sonora/releases/latest"
 
 @Composable
-private fun PairedRow(device: PairedDevice, addons: List<com.music.bitchord.connect.ConnectAddon>, subtitle: String) {
+private fun PairedRow(
+    device: PairedDevice,
+    addons: List<com.music.bitchord.connect.ConnectAddon>,
+    subtitle: String,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
     Column {
     SettingsRow(
         icon = if (device.form == "desktop") Icons.Rounded.Computer else Icons.Rounded.Laptop,
         title = device.name,
         subtitle = subtitle,
         trailing = {
-            TextButton(onClick = { LanConnect.forget(device.id) }) {
-                Text(stringResource(R.string.connect_forget))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (actionLabel != null && onAction != null) {
+                    TextButton(onClick = onAction) {
+                        Text(actionLabel)
+                    }
+                }
+                TextButton(onClick = { LanConnect.forget(device.id) }) {
+                    Text(stringResource(R.string.connect_forget))
+                }
             }
         },
     )

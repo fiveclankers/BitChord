@@ -69,6 +69,7 @@
     "critical-fork-path": [
       "app/src/**/AndroidManifest.xml",
       "app/src/main/res/drawable/ic_launcher*",
+      "app/src/main/res/drawable-nodpi/ic_launcher_aria.png",
       "app/src/main/res/drawable/ic_logo*",
       "app/src/main/res/drawable/ic_notification_logo*",
       "app/src/main/res/mipmap*/**",
@@ -91,6 +92,13 @@
       "app/src/main/java/com/music/bitchord/BitChordApplication.kt",
       "app/src/main/java/com/music/bitchord/ui/screens/ConnectSettings.kt",
       "app/src/main/java/com/music/bitchord/ui/screens/SettingsSheet.kt",
+      "app/src/main/java/com/music/bitchord/data/apple/**",
+      "app/src/main/java/com/music/bitchord/data/scrobbling/PlaybackScrobbleTracker.kt",
+      "app/src/main/java/com/music/bitchord/ui/player/AndroidPlayerHost.kt",
+      "app/src/main/java/com/music/bitchord/ui/components/AudioPipelineDialog.kt",
+      "sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/AudioOutputSheet.kt",
+      "sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/PlayerHost.kt",
+      "sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/PlayerControls.kt",
       "sharedUi/src/commonMain/kotlin/com/music/bitchord/ui/player/AudioOutputSheet.kt",
       "sharedUi/src/commonMain/kotlin/com/music/bitchord/ui/player/PlayerHost.kt"
     ]
@@ -172,16 +180,16 @@
       },
       {
         "path": "app/src/main/res/drawable/ic_launcher_foreground.xml",
-        "description": "Aria launcher foreground vector accent",
+        "description": "Aria launcher artwork",
         "substrings": [
-          "#91F5CF"
+          "@drawable/ic_launcher_aria"
         ]
       },
       {
         "path": "app/src/main/res/drawable/ic_launcher_background.xml",
         "description": "Aria launcher background color",
         "substrings": [
-          "#0B2325"
+          "#120F20"
         ]
       },
       {

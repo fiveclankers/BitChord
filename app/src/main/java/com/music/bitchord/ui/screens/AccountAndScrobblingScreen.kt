@@ -32,7 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.R
 import com.music.bitchord.data.model.Account
-import com.music.bitchord.data.navidrome.NavidromeConfig
+import com.music.bitchord.connect.LanConnect
 import com.music.bitchord.data.scrobbling.ResonanceManager
 import com.music.bitchord.data.settings.AppSettings
 import kotlin.math.roundToInt
@@ -72,10 +72,8 @@ fun AccountAndScrobblingScreen(
     val resonancePrimaryArtistOnly by AppSettings.resonancePrimaryArtistOnly.collectAsStateWithLifecycle()
     val resonanceThresholdPercent by AppSettings.resonanceThresholdPercent.collectAsStateWithLifecycle()
     val resonanceConfigured = ResonanceManager.isConfigured(resonanceServer, resonanceUsername, resonanceApiKey)
-    val navidromeUrl by NavidromeConfig.serverUrl.collectAsStateWithLifecycle()
-    val navidromeServerForwardsLastFm by NavidromeConfig.serverForwardsLastFm.collectAsStateWithLifecycle()
-    val navidromeServerForwardsListenBrainz by NavidromeConfig.serverForwardsListenBrainz.collectAsStateWithLifecycle()
-    val navidromeConfigured = NavidromeConfig.isConfigured() || navidromeUrl.isNotBlank()
+    val desktopId by LanConnect.speakerPeer.collectAsStateWithLifecycle()
+    val desktops by LanConnect.peers.collectAsStateWithLifecycle()
     val discordToken by AppSettings.discordToken.collectAsStateWithLifecycle()
     val discordUsername by AppSettings.discordUsername.collectAsStateWithLifecycle()
     val discordRpcEnabled by AppSettings.discordRpcEnabled.collectAsStateWithLifecycle()
@@ -175,7 +173,12 @@ fun AccountAndScrobblingScreen(
         if (AppSettings.scrobblingAvailable) {
             SettingsGroup(
                 header = stringResource(R.string.scrobbling),
-                footer = stringResource(R.string.scrobbling_footer),
+                footer = if (desktopId != null) {
+                    val name = desktops.firstOrNull { it.id == desktopId }?.name ?: "Sonora"
+                    "Listening on $name. Aria pauses its own reporting while you control the desktop."
+                } else {
+                    "Only the device playing the music reports the listen. Switching devices keeps your progress."
+                },
             ) {
                 SettingsRow(
                     icon = SfIcons.Cloud,
@@ -343,38 +346,7 @@ fun AccountAndScrobblingScreen(
                         steps = 17,
                     )
                 }
-                if (navidromeConfigured) {
-                    RowDivider()
-                    SettingsRow(
-                        icon = SfIcons.Cloud,
-                        title = stringResource(R.string.navidrome_server_forwards_lastfm),
-                        subtitle = stringResource(R.string.navidrome_server_forwards_lastfm_subtitle),
-                        trailing = {
-                            IosSwitch(
-                                checked = navidromeServerForwardsLastFm,
-                                onCheckedChange = NavidromeConfig::setServerForwardsLastFm,
-                            )
-                        },
-                        onClick = {
-                            NavidromeConfig.setServerForwardsLastFm(!navidromeServerForwardsLastFm)
-                        },
-                    )
-                    RowDivider()
-                    SettingsRow(
-                        icon = SfIcons.Cloud,
-                        title = stringResource(R.string.navidrome_server_forwards_listenbrainz),
-                        subtitle = stringResource(R.string.navidrome_server_forwards_listenbrainz_subtitle),
-                        trailing = {
-                            IosSwitch(
-                                checked = navidromeServerForwardsListenBrainz,
-                                onCheckedChange = NavidromeConfig::setServerForwardsListenBrainz,
-                            )
-                        },
-                        onClick = {
-                            NavidromeConfig.setServerForwardsListenBrainz(!navidromeServerForwardsListenBrainz)
-                        },
-                    )
-                }
+
             }
 
             if (lastfmEnabled && lastfmSessionKey.isNotBlank()) {

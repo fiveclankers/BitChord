@@ -269,7 +269,8 @@ object NavidromeIndex {
         artist: String,
         durationSec: Int?,
         isrc: String? = null,
-    ): NavidromeMatch? = matcherIndex.findMatch(title, artist, durationSec, isrc)
+        allowVideoDrift: Boolean = false,
+    ): NavidromeMatch? = matcherIndex.findMatch(title, artist, durationSec, isrc, allowVideoDrift)
 
     @Synchronized
     fun clearCache() {

@@ -154,6 +154,13 @@ data class State(
     val rate: Float = 1f,
     /** Optional scrobble progress for take-back handoff (omitted when null or mirroring). */
     val scrobble: ScrobbleHandoff? = null,
+    /** The speaker reports these from playback. A catalogue id alone proves neither. */
+    val source: String? = null,
+    val quality: String? = null,
+    /** The phone is deliberately playing a separate queue. */
+    val independent: Boolean = false,
+    /** PC can prepare an Apple fallback and wait for the phone to start before pausing. */
+    val canRequestTransfer: Boolean = false,
 ) : ConnectMessage
 
 @Serializable

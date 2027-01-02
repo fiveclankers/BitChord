@@ -116,8 +116,8 @@ object LanConnect {
     /** How far the computer's idea of the playhead may stray before it is corrected. */
     private const val DRIFT_MS = 250L
 
-    /** How long after a desktop is found playing before this phone follows it. */
-    private const val FOLLOW_DELAY_MS = 400L
+    /** Short coalescing window when State arrives just ahead of Queue. */
+    private const val FOLLOW_DELAY_MS = 120L
 
     /** A desktop that is connected right now. */
     data class Peer(
@@ -135,9 +135,12 @@ object LanConnect {
         /** Its playhead now, run on from the last report. */
         fun positionNow(): Long {
             val s = state ?: return 0L
-            if (!s.playing || s.buffering) return s.positionMs
-            val ran = android.os.SystemClock.elapsedRealtime() - stateAt
-            return (s.positionMs + ran).let { if (s.durationMs > 0) it.coerceAtMost(s.durationMs) else it }
+            val dur = s.durationMs.takeIf { it > 0L } ?: s.track?.durationMs?.takeIf { it > 0L } ?: 0L
+            val base = s.positionMs.coerceAtLeast(0L)
+            if (!s.playing || s.buffering || s.ended) return if (dur > 0L) base.coerceAtMost(dur) else base
+            val rate = s.rate.takeIf { it.isFinite() && it >= 0f } ?: 1f
+            val ran = ((android.os.SystemClock.elapsedRealtime() - stateAt).coerceAtLeast(0L) * rate).toLong()
+            return (base + ran).let { if (dur > 0L) it.coerceAtMost(dur) else it }
         }
     }
 
@@ -170,6 +173,10 @@ object LanConnect {
     private val _speakerVolume = MutableStateFlow<Float?>(null)
     /** That desktop's volume, 0..1, while it is the speaker. */
     val speakerVolume: StateFlow<Float?> = _speakerVolume.asStateFlow()
+
+    /** Explicit independent playback mode: phone and PC play separate queues concurrently. */
+    private val _independentMode = MutableStateFlow(false)
+    val independentMode: StateFlow<Boolean> = _independentMode.asStateFlow()
 
     private lateinit var app: Context
     private var store: ConnectStore? = null
@@ -443,11 +450,15 @@ object LanConnect {
         scrobbleHandoffProvider = captureScrobbleHandoff
         scrobbleHandoffReceiver = onIncomingScrobbleHandoff
         speaker = it
+        // Cold start: if a paired PC already connected and reported active playback
+        // before PlaybackService created PcSpeaker, mirror it immediately once init settles.
+        main.post { maybeFollowActivePeer() }
     }
 
     fun releaseSpeaker() {
         cancelPendingAutoRoute()
-        speaker?.takeIf { it.active }?.stop(resumeHere = false)
+        cancelPendingFollow()
+        speaker?.takeIf { it.active }?.stop(resumeHere = false, notifyPeer = false)
         speaker = null
         localPlayerProvider = null
         scrobbleHandoffProvider = null
@@ -456,11 +467,59 @@ object LanConnect {
         _speakerVolume.value = null
     }
 
-    /** The output drawer's row for a desktop. Main thread. */
+    /** Whether this phone currently has a track loaded locally (playing or paused). */
+    fun hasLocalTrack(): Boolean {
+        if (speaker?.active == true) return false
+        return localPlayerProvider?.invoke()?.currentMediaItem != null ||
+            controller?.takeIf { it.isConnected }?.currentMediaItem != null
+    }
+
+    private fun isLocalPlaybackActive(): Boolean {
+        if (speaker?.active == true) return false
+        val p = localPlayerProvider?.invoke()
+        if (p != null) return p.playWhenReady && p.playbackState != Player.STATE_ENDED
+        val c = controller?.takeIf { it.isConnected }
+        return c != null && c.playWhenReady && c.playbackState != Player.STATE_ENDED
+    }
+
+    private fun otherRemoteActive(): Boolean =
+        CastController.state.value.casting ||
+            WearBridge.watchOutput.value.active ||
+            com.music.bitchord.data.listentogether.ListenTogether.state.value.inParty
+
+    /**
+     * Explicit device-picker selection of a PC: if that PC is already playing and
+     * this phone is idle, rejoins/controls the PC without stomping its playback;
+     * otherwise transfers this phone's playback to that PC. Main thread.
+     */
     fun selectPeer(id: String) {
+        val peer = _peers.value.firstOrNull { it.id == id }
+        val action = ConnectSessionPolicy.resolvePeerTapAction(
+            isCurrentSpeaker = speaker?.peerId == id && speaker?.active == true,
+            peerState = peer?.state,
+            phoneHasTrack = hasLocalTrack(),
+        )
+        when (action) {
+            PeerTapAction.NONE -> return
+            PeerTapAction.FOLLOW_REMOTE -> {
+                if (!isLocalPlaybackActive()) {
+                    followPeerExplicit(id)
+                } else {
+                    transferToPeer(id)
+                }
+            }
+            PeerTapAction.TRANSFER_TO_PEER -> transferToPeer(id)
+        }
+    }
+
+    /** Explicitly transfers this phone's current queue and position to [id]. Main thread. */
+    fun transferToPeer(id: String) {
         cancelPendingAutoRoute()
+        cancelPendingFollow()
         disconnectedSpeaker = null
+        suppressedAutoFollowPeer = null
         localOverrideActive = false
+        _independentMode.value = false
         rejectedAutoRouteMediaIds.clear()
         cancelLoad()
         if (speaker?.peerId == id && speaker?.active == true) return
@@ -472,31 +531,150 @@ object LanConnect {
         if (s == null) {
             // The playback service isn't up (nothing has played yet): wake it
             // and try again once its speaker exists.
-            withController { main.post { speaker?.start(id) } }
+            withController { main.post { transferToPeer(id) } }
             return
         }
         s.start(id)
+        publishNow()
+    }
+
+    /**
+     * Explicitly rejoins/controls a connected PC that is already playing (or paused
+     * with a track) without sending a Load or disturbing the PC's audio. Main thread.
+     */
+    fun followPeerExplicit(id: String) {
+        cancelPendingAutoRoute()
+        cancelPendingFollow()
+        disconnectedSpeaker = null
+        suppressedAutoFollowPeer = null
+        localOverrideActive = false
+        _independentMode.value = false
+        rejectedAutoRouteMediaIds.clear()
+        cancelLoad()
+        if (speaker?.peerId == id && speaker?.active == true) return
+        if (CastController.state.value.casting) CastController.disconnect(resumeHere = false)
+        if (WearBridge.watchOutput.value.active) WearBridge.leaveWatchOutput()
+        val peer = _peers.value.firstOrNull { it.id == id } ?: return
+        val state = peer.state?.takeIf(ConnectSessionPolicy::isAttachableDesktopState)
+        if (state == null) {
+            transferToPeer(id)
+            return
+        }
+        val s = speaker
+        if (s == null) {
+            withController { main.post { followPeerExplicit(id) } }
+            return
+        }
+        s.attach(id, state, peer.queue, stateAt = peer.stateAt, forcePauseLocal = true)
+        publishNow()
+    }
+
+    /**
+     * Explicit Independent Mode: keep any connected PC playing untouched while
+     * detaching this phone so it can play a different song concurrently.
+     * Outgoing Connect [State] frames advertise `independent = true` so a paused
+     * desktop never auto-follows this phone. Main thread.
+     */
+    fun enterIndependentMode() {
+        cancelPendingAutoRoute()
+        cancelPendingFollow()
+        disconnectedSpeaker = null
+        suppressedAutoFollowPeer = null
+        localOverrideActive = true
+        _independentMode.value = true
+        speaker?.takeIf { it.active }?.stop(
+            resumeHere = false,
+            notifyPeer = false,
+            restoreStashedLocal = true,
+        )
+        // MediaController still holds the PC snapshot until Media3's route event.
+        publishSoon()
+    }
+
+    /**
+     * Leaves explicit Independent Mode without stomping active local playback.
+     * When [rejoinIfIdle] is true and this phone is idle, mirrors an actively
+     * playing desktop peer if one is connected. Main thread.
+     */
+    fun exitIndependentMode(rejoinIfIdle: Boolean = true) {
+        if (!_independentMode.value) return
+        _independentMode.value = false
+        localOverrideActive = false
+        suppressedAutoFollowPeer = null
+        if (rejoinIfIdle) {
+            maybeFollowActivePeer()
+        }
+        publishNow()
     }
 
     /**
      * A desktop playing music of its own while this phone is idle: the phone
      * becomes its remote by itself, showing the desktop's track and queue,
-     * with nothing sent to it. A moment late, so the queue that follows the
-     * report has arrived too.
+     * with nothing sent to it.
      */
     private var disconnectedSpeaker: String? = null
+    private var suppressedAutoFollowPeer: String? = null
+    private var pendingFollowPeer: String? = null
+    private var pendingFollowRunnable: Runnable? = null
+
+    private fun cancelPendingFollow() {
+        pendingFollowRunnable?.let(main::removeCallbacks)
+        pendingFollowRunnable = null
+        pendingFollowPeer = null
+    }
 
     private fun followPeerSoon(id: String) {
-        main.postDelayed({ followPeer(id) }, FOLLOW_DELAY_MS)
+        cancelPendingFollow()
+        pendingFollowPeer = id
+        val task = Runnable {
+            pendingFollowRunnable = null
+            pendingFollowPeer = null
+            followPeer(id)
+        }
+        pendingFollowRunnable = task
+        main.postDelayed(task, FOLLOW_DELAY_MS)
+    }
+
+    private fun maybeFollowActivePeer() {
+        val activeSpeakerId = speaker?.takeIf { it.active }?.peerId
+        val candidate = _peers.value.firstOrNull { peer ->
+            ConnectSessionPolicy.shouldAutoFollowOnColdStart(
+                peerId = peer.id,
+                state = peer.state,
+                activeSpeakerPeerId = activeSpeakerId,
+                disconnectedSpeakerPeerId = disconnectedSpeaker,
+                independentMode = _independentMode.value,
+                suppressedPeerId = suppressedAutoFollowPeer,
+                localPlaybackActive = isLocalPlaybackActive(),
+                otherRemoteActive = otherRemoteActive(),
+                incomingLoadActive = incoming != null,
+            )
+        } ?: return
+        followPeer(candidate.id)
     }
 
     private fun followPeer(id: String) {
         val peer = _peers.value.firstOrNull { it.id == id } ?: return
-        if (incoming != null) return
-        val state = peer.state?.takeIf { it.active && (it.playing || disconnectedSpeaker == id) } ?: return
-        if (speaker?.active == true) return
-        if (CastController.state.value.casting || WearBridge.watchOutput.value.active) return
-        if (com.music.bitchord.data.listentogether.ListenTogether.state.value.inParty) return
+        val canFollow = ConnectSessionPolicy.shouldAutoFollowOnColdStart(
+            peerId = id,
+            state = peer.state,
+            activeSpeakerPeerId = speaker?.takeIf { it.active }?.peerId,
+            disconnectedSpeakerPeerId = disconnectedSpeaker,
+            independentMode = _independentMode.value,
+            suppressedPeerId = suppressedAutoFollowPeer,
+            localPlaybackActive = isLocalPlaybackActive(),
+            otherRemoteActive = otherRemoteActive(),
+            incomingLoadActive = incoming != null,
+        )
+        if (!canFollow) {
+            // If phone started local playback while PC was disconnected, don't
+            // force a rejoin on reconnect.
+            if (disconnectedSpeaker == id && (isLocalPlaybackActive() || _independentMode.value)) {
+                disconnectedSpeaker = null
+            }
+            return
+        }
+        val state = peer.state ?: return
         val s = speaker
         if (s == null) {
             // Nothing has played here yet: wake the playback service, and
@@ -506,8 +684,10 @@ object LanConnect {
             }
             return
         }
-        disconnectedSpeaker = null
-        s.attach(id, state, peer.queue)
+        if (s.attach(id, state, peer.queue, stateAt = peer.stateAt, forcePauseLocal = false)) {
+            disconnectedSpeaker = null
+            publishNow()
+        }
     }
 
     /** Hands playback to the preferred (or first connected) paired Sonora PC. */
@@ -517,7 +697,7 @@ object LanConnect {
             pairedSonoraEnabled = true,
             preferredPeerId = AppleMusicConfig.preferredPeerId.value,
         ) ?: return false
-        selectPeer(targetId)
+        transferToPeer(targetId)
         return true
     }
 
@@ -556,7 +736,7 @@ object LanConnect {
             cancelPendingAutoRoute()
             return
         }
-        if (incoming != null || localOverrideActive) {
+        if (incoming != null || localOverrideActive || _independentMode.value) {
             cancelPendingAutoRoute()
             return
         }
@@ -662,7 +842,7 @@ object LanConnect {
                             WearBridge.watchOutput.value.active,
                         inListenTogetherParty = com.music.bitchord.data.listentogether.ListenTogether.state.value.inParty,
                         incomingLoadActive = incoming != null,
-                        localOverrideActive = localOverrideActive,
+                        localOverrideActive = localOverrideActive || _independentMode.value,
                         rejectedByPeer = mediaId in rejectedAutoRouteMediaIds,
                         isLocalOrDownloaded = isLocalUri || isDownloaded,
                         isVideo = isVideo,
@@ -684,10 +864,31 @@ object LanConnect {
 
     /** Take the music back from the desktop onto this phone. */
     fun leavePeer(resumeHere: Boolean = true) {
+        val activeSpeaker = speaker?.takeIf { it.active } ?: return
         cancelPendingAutoRoute()
+        cancelPendingFollow()
         disconnectedSpeaker = null
-        if (resumeHere) localOverrideActive = true
-        speaker?.takeIf { it.active }?.stop(resumeHere)
+        val previousPeer = activeSpeaker.peerId
+        // Ask Sonora to enrich Apple items with an alternate id and fresh
+        // scrobble progress before moving audio. Older PCs use local take-back.
+        if (resumeHere && previousPeer != null) {
+            val pc = _peers.value.firstOrNull { it.id == previousPeer }?.state
+            val id = pc?.track?.id
+            val session = sessions[previousPeer]
+            if (pc?.active == true && pc.canRequestTransfer && id != null &&
+                (isAppleTrackId(id) || !isPortable(id)) && session != null
+            ) {
+                session.send(Control("transferHere", id = id))
+                return
+            }
+        }
+        if (resumeHere) {
+            _independentMode.value = false
+            localOverrideActive = true
+            suppressedAutoFollowPeer = previousPeer
+        }
+        activeSpeaker.stop(resumeHere = resumeHere, notifyPeer = true)
+        if (resumeHere) publishNow()
     }
 
     fun setPeerVolume(fraction: Float) {
@@ -916,6 +1117,10 @@ object LanConnect {
         scope.launch { s?.stop(500, 1500) }
         main.post {
             cancelPendingAutoRoute()
+            cancelPendingFollow()
+            disconnectedSpeaker = null
+            suppressedAutoFollowPeer = null
+            _independentMode.value = false
             leavePeer(resumeHere = false)
         }
     }
@@ -1143,6 +1348,8 @@ object LanConnect {
 
     private fun removePeer(id: String) {
         _peers.update { list -> list.filterNot { it.id == id } }
+        if (suppressedAutoFollowPeer == id) suppressedAutoFollowPeer = null
+        if (pendingFollowPeer == id) cancelPendingFollow()
         if (incoming?.from == id) cancelLoad()
         if (speaker?.peerId == id && speaker?.active == true) {
             disconnectedSpeaker = id
@@ -1159,30 +1366,72 @@ object LanConnect {
         when (message) {
             is State -> {
                 message.track?.let(::recordWireTrackMetadata)
-                val before = _peers.value.firstOrNull { it.id == from }?.state
-                updatePeer(from) { it.copy(state = message, stateAt = android.os.SystemClock.elapsedRealtime()) }
-                speaker?.takeIf { it.peerId == from }?.onState(message)
-                // Just found playing, or just started: follow it. Only on the
-                // change, so taking the music back here isn't undone by the
-                // desktop's next report.
-                val wasPlaying = before?.active == true && before.playing
-                if (message.active && ((message.playing && !wasPlaying) || disconnectedSpeaker == from)) {
-                    followPeerSoon(from)
+                val now = android.os.SystemClock.elapsedRealtime()
+                val beforePeer = _peers.value.firstOrNull { it.id == from }
+                val before = beforePeer?.state
+                if (suppressedAutoFollowPeer == from && (!message.active || !message.playing)) {
+                    suppressedAutoFollowPeer = null
+                }
+                updatePeer(from) { it.copy(state = message, stateAt = now) }
+                speaker?.takeIf { it.peerId == from }?.onState(message, now)
+                // Reconnect with active local playback or independent mode never stomps the phone.
+                if (disconnectedSpeaker == from && (isLocalPlaybackActive() || _independentMode.value)) {
+                    disconnectedSpeaker = null
+                }
+                val shouldFollow = ConnectSessionPolicy.shouldAutoFollowOnState(
+                    peerId = from,
+                    before = before,
+                    incoming = message,
+                    activeSpeakerPeerId = speaker?.takeIf { it.active }?.peerId,
+                    disconnectedSpeakerPeerId = disconnectedSpeaker,
+                    independentMode = _independentMode.value,
+                    suppressedPeerId = suppressedAutoFollowPeer,
+                    localPlaybackActive = isLocalPlaybackActive(),
+                    otherRemoteActive = otherRemoteActive(),
+                    incomingLoadActive = incoming != null,
+                )
+                if (shouldFollow) {
+                    val existingQueue = beforePeer?.queue
+                    val track = message.track
+                    val queueAlreadyMatches = existingQueue != null &&
+                        track != null &&
+                        !existingQueue.edit &&
+                        existingQueue.index in existingQueue.tracks.indices &&
+                        existingQueue.tracks[existingQueue.index].matches(track)
+                    if (queueAlreadyMatches) {
+                        cancelPendingFollow()
+                        followPeer(from)
+                    } else {
+                        followPeerSoon(from)
+                    }
                 }
             }
             is Queue -> {
                 message.tracks.forEach(::recordWireTrackMetadata)
                 updatePeer(from) { it.copy(queue = message) }
                 speaker?.takeIf { it.peerId == from }?.onQueue(message)
+                // If State arrived just before Queue on cold start, attach immediately now.
+                if (pendingFollowPeer == from && !message.edit && message.index in message.tracks.indices) {
+                    val peerState = _peers.value.firstOrNull { it.id == from }?.state
+                    val track = peerState?.track
+                    if (track != null && message.tracks[message.index].matches(track)) {
+                        cancelPendingFollow()
+                        followPeer(from)
+                    }
+                }
             }
             is Load -> receiveLoad(from, message)
             is Control -> {
+                // A stale remote command after splitting the queues cannot affect
+                // independent playback. An explicit Load starts a new handoff.
+                if (_independentMode.value && message.action != "sync") return
                 // A seek immediately after choosing a song belongs to the new queue.
                 val pending = incoming
                 if (pending == null) receiveControl(message)
                 else if (pending.from == from) pending.defer(message)
             }
             is Release -> {
+                if (_independentMode.value) return
                 if (incoming?.from == from) cancelLoad()
                 if (message.stop && speaker?.active != true) withController { it.pause() }
             }
@@ -1221,8 +1470,11 @@ object LanConnect {
             return
         }
         cancelPendingAutoRoute()
+        cancelPendingFollow()
         cancelLoad()
         disconnectedSpeaker = null
+        suppressedAutoFollowPeer = null
+        _independentMode.value = false
         localOverrideActive = true
         val pending = IncomingQueue(from)
         incoming = pending
@@ -1455,23 +1707,26 @@ object LanConnect {
         val c = controller?.takeIf { it.isConnected } ?: return
         if (sessions.isEmpty()) return
         val remote = speaker?.active == true || CastController.state.value.casting || WearBridge.watchOutput.value.active
+        val independent = !remote && _independentMode.value
         val item = c.currentMediaItem
         val now = android.os.SystemClock.elapsedRealtime()
         val state = State(
-            active = !remote && item != null,
-            playing = !remote && c.playWhenReady && c.playbackState != Player.STATE_ENDED,
-            buffering = c.playbackState == Player.STATE_BUFFERING,
-            ended = c.playbackState == Player.STATE_ENDED,
-            track = item?.toSong()?.toConnect(),
+            active = !remote && item != null && c.playerError == null,
+            // A play request on an idle/failed decoder is not a handoff acknowledgement.
+            playing = !remote && (c.isPlaying || (c.playWhenReady && c.playbackState == Player.STATE_BUFFERING)),
+            buffering = !remote && c.playbackState == Player.STATE_BUFFERING,
+            ended = !remote && c.playbackState == Player.STATE_ENDED,
+            track = if (remote) null else item?.toSong()?.toConnect(),
             // A mirrored desktop clock is not local playback. Sending it back
             // as a paused playhead looks like a new seek every poll.
             positionMs = if (remote) 0L else c.currentPosition.coerceAtLeast(0L),
-            durationMs = c.duration.takeIf { it != C.TIME_UNSET }?.coerceAtLeast(0L) ?: 0L,
+            durationMs = if (remote) 0L else c.duration.takeIf { it != C.TIME_UNSET }?.coerceAtLeast(0L) ?: 0L,
             volume = localVolume(),
             repeat = Repeat.fromPlayer(c.repeatMode),
             shuffle = QueueShuffle.enabled.value,
             rate = c.playbackParameters.speed,
             scrobble = if (!remote && item != null) scrobbleHandoffProvider?.invoke(item.mediaId) else null,
+            independent = independent,
         )
         val previous = lastSent
         val expected = previous?.let {

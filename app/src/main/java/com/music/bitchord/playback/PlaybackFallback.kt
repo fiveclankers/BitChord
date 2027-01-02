@@ -2,6 +2,9 @@ package com.music.bitchord.playback
 
 import android.os.Bundle
 import androidx.media3.common.MediaItem
+import com.music.bitchord.connect.isAppleTrackId
+import com.music.bitchord.data.navidrome.NavidromeIndex
+import com.music.bitchord.data.sources.SourceRegistry
 
 /**
  * The one-way escape from a higher-quality source that failed after it had
@@ -68,7 +71,14 @@ internal object PlaybackFallback {
  */
 internal fun MediaItem.toYouTubeFallbackMediaItem(): MediaItem? {
     val song = toSong()
-    if (song.hasYouTubeOriginal()) return song.toDirectYouTubeMediaItem()
+    val hasDirectYouTubeVideo = song.isVideo &&
+        song.videoId.isNotBlank() &&
+        !song.videoId.startsWith("content://") &&
+        !song.videoId.startsWith("file://") &&
+        !NavidromeIndex.isNavidromeKey(song.videoId) &&
+        !isAppleTrackId(song.videoId) &&
+        SourceRegistry.parseTrackKey(song.videoId) == null
+    if (song.hasYouTubeOriginal() || hasDirectYouTubeVideo) return song.toDirectYouTubeMediaItem()
 
     val currentUri = localConfiguration?.uri ?: return null
     if (currentUri.authority != "source" && currentUri.authority != "navidrome" && currentUri.authority != "apple") return null

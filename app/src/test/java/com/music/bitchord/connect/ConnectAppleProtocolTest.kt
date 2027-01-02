@@ -6,6 +6,7 @@ import com.music.bitchord.data.navidrome.NavidromeStreamPlan
 import com.music.bitchord.data.navidrome.NavidromeTrack
 import com.music.bitchord.data.navidrome.ProbeState
 import com.music.bitchord.data.sources.StreamFormat
+import com.music.bitchord.data.sources.SourceStream
 import com.music.bitchord.playback.NavidromePlaybackBridge
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -432,5 +433,18 @@ class ConnectAppleProtocolTest {
         assertNull(NavidromePlaybackBridge.matchedSongId(appleKey))
         assertFalse(ApplePlaybackBridge.isNavidromeResolved(appleKey))
         assertTrue(ApplePlaybackBridge.pinnedRendition(appleKey) is ApplePlaybackBridge.PinnedRendition.YouTubeFallback)
+    }
+
+    @Test
+    fun appleHandoffRetainsSelectedAddonAndHeadersAcrossSeeks() {
+        val id = "apple:12345"
+        val stream = SourceStream("https://example.invalid/audio", headers = mapOf("Accept" to "audio/flac"))
+        ApplePlaybackBridge.pinAddon(id, stream, "Library")
+        val pinned = ApplePlaybackBridge.pinnedRendition(id) as ApplePlaybackBridge.PinnedRendition.Addon
+        assertEquals("Library", pinned.name)
+        assertEquals(stream, pinned.stream)
+        assertFalse(ApplePlaybackBridge.isNavidromeResolved(id))
+        ApplePlaybackBridge.clearPin(id)
+        assertNull(ApplePlaybackBridge.pinnedRendition(id))
     }
 }

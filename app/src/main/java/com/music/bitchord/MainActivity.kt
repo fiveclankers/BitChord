@@ -279,8 +279,11 @@ import com.music.bitchord.ui.components.HeldContextMenu
 import com.music.bitchord.ui.components.HeldItem
 import androidx.media3.session.MediaController
 import com.music.bitchord.playback.QualityUpgrade
+import com.music.bitchord.playback.MusicVideoAudioSync
+import com.music.bitchord.playback.StableSessionPlayer
 import com.music.bitchord.playback.rememberMediaController
 import com.music.bitchord.playback.rememberPlayerState
+import com.music.bitchord.playback.resolvePlaybackDurationMs
 import com.music.bitchord.playback.setQueueDragActive
 import com.music.bitchord.ui.MainViewModel
 import com.music.bitchord.ui.SearchSource
@@ -2831,7 +2834,8 @@ private fun BitChordApp(
             onPrevious = { controller?.seekToPrevious() },
             previousRestarts = {
                 controller?.let {
-                    it.currentPosition > it.maxSeekToPreviousPosition || !it.hasPreviousMediaItem()
+                    val livePos = StableSessionPlayer.running?.currentPosition ?: it.currentPosition
+                    livePos > it.maxSeekToPreviousPosition || !it.hasPreviousMediaItem()
                 } ?: true
             },
             currentPlaybackSong = { controller?.currentMediaItem?.toSong() },
@@ -2844,8 +2848,11 @@ private fun BitChordApp(
                     // the duration, so a fraction dropped seconds after
                     // a transition would otherwise be scaled by the
                     // previous song's length.
-                    val duration = player.duration
-                    if (duration > 0) {
+                    val duration = resolvePlaybackDurationMs(
+                        controllerDurationMs = player.duration,
+                        sessionDurationMs = StableSessionPlayer.running?.liveDurationMs,
+                    )
+                    if (duration > 0L) {
                         player.seekTo(
                             (fraction * duration).toLong()
                                 .coerceIn(0L, (duration - SEEK_END_GUARD_MS).coerceAtLeast(0L)),
@@ -2867,9 +2874,12 @@ private fun BitChordApp(
                     // final millisecond, which ends the track and starts
                     // the next one: tapping the last line of a song
                     // skipped it.
-                    val duration = player.duration
+                    val duration = resolvePlaybackDurationMs(
+                        controllerDurationMs = player.duration,
+                        sessionDurationMs = StableSessionPlayer.running?.liveDurationMs,
+                    )
                     player.seekTo(
-                        if (duration > 0) {
+                        if (duration > 0L) {
                             target.coerceIn(0L, (duration - SEEK_END_GUARD_MS).coerceAtLeast(0L))
                         } else {
                             target.coerceAtLeast(0L)
@@ -5065,7 +5075,8 @@ private fun BitChordApp(
                 // match sounds like a wrong match whether or not anything
                 // announced itself. See [Song.hasYouTubeOriginal].
                 onRollbackToOriginal = if (fromPlayer &&
-                    song.hasYouTubeOriginal() &&
+                    (song.hasYouTubeOriginal() ||
+                        (song.isVideo && MusicVideoAudioSync.activeAlignment(song.videoId) != null)) &&
                     // Nothing to revert *from*: the listener is hearing a
                     // file they saved, not a stream anything chose.
                     song.localUri == null &&

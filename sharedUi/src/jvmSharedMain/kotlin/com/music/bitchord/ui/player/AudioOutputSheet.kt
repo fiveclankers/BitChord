@@ -95,6 +95,8 @@ internal fun AudioOutputSheet(
     val cast by PlayerPlatform.host.castState.collectAsStateWithLifecycle()
     val watch by PlayerPlatform.host.watchOutput.collectAsStateWithLifecycle()
     val pcs by PlayerPlatform.host.connectOutputs.collectAsStateWithLifecycle()
+    val independentMode by PlayerPlatform.host.connectIndependentMode.collectAsStateWithLifecycle()
+    val activePc = pcs.firstOrNull { it.active }
     // A watch comes and goes; ask again each time the drawer opens.
     LaunchedEffect(Unit) { PlayerPlatform.host.refreshWatchOutput() }
 
@@ -116,6 +118,7 @@ internal fun AudioOutputSheet(
                 OutputRow(
                     device = device,
                     accountName = accountName,
+                    inactiveSubtitle = activePc?.let { "Move playback here from ${it.name}" },
                     onSelect = { PlayerPlatform.host.selectAudioOutput(device.id) },
                 )
             }
@@ -130,8 +133,27 @@ internal fun AudioOutputSheet(
             // BitChord on a PC on this network, by the PC's own name.
             if (pcs.isNotEmpty()) {
                 pcs.forEach { pc ->
-                    ConnectRow(pc = pc, onClick = { PlayerPlatform.host.selectConnectOutput(pc.id) })
+                    ConnectRow(
+                        pc = pc,
+                        onPrimaryClick = {
+                            if (pc.canRejoin) {
+                                PlayerPlatform.host.rejoinConnectOutput(pc.id)
+                            } else {
+                                PlayerPlatform.host.transferToConnectOutput(pc.id)
+                            }
+                        },
+                        onTransferClick = if (!pc.active && pc.canRejoin && pc.canTransfer) {
+                            { PlayerPlatform.host.transferToConnectOutput(pc.id) }
+                        } else {
+                            null
+                        },
+                    )
                 }
+                IndependentModeRow(
+                    active = independentMode,
+                    activePcName = activePc?.name,
+                    onClick = { PlayerPlatform.host.setConnectIndependentMode(!independentMode) },
+                )
             } else if (PlayerPlatform.host.canOpenConnect) {
                 ConnectSetupRow(
                     onClick = {
@@ -161,7 +183,8 @@ internal fun AudioOutputSheet(
 private fun AudioPipelineRow(onClick: () -> Unit) {
     val haptics = rememberHaptics()
     val outputFormat by PlayerPlatform.host.outputFormat.collectAsStateWithLifecycle()
-    val subtitle = outputFormat.summary
+    val desktop by PlayerPlatform.host.desktopStream.collectAsStateWithLifecycle()
+    val subtitle = desktop?.label ?: outputFormat.summary
 
     Row(
         modifier = Modifier
@@ -308,7 +331,11 @@ private fun WatchRow(watch: WatchOutputUi, onClick: () -> Unit) = RemoteRow(
 
 /** A PC running BitChord, by its own name, with what it is playing by itself when it is. */
 @Composable
-private fun ConnectRow(pc: ConnectOutputUi, onClick: () -> Unit) = RemoteRow(
+private fun ConnectRow(
+    pc: ConnectOutputUi,
+    onPrimaryClick: () -> Unit,
+    onTransferClick: (() -> Unit)? = null,
+) = RemoteRow(
     icon = if (pc.form == "desktop") Icons.Rounded.Computer else Icons.Rounded.Laptop,
     title = pc.name,
     subtitle = pc.detail ?: when {
@@ -317,6 +344,27 @@ private fun ConnectRow(pc: ConnectOutputUi, onClick: () -> Unit) = RemoteRow(
         else -> stringResource(Res.string.connect_output_subtitle)
     },
     active = pc.active,
+    onClick = onPrimaryClick,
+    secondaryActionLabel = if (onTransferClick != null) "Play on PC" else null,
+    onSecondaryAction = onTransferClick,
+)
+
+/** Explicit independent playback mode: keeps PC audio playing while phone plays its own queue. */
+@Composable
+private fun IndependentModeRow(
+    active: Boolean,
+    activePcName: String?,
+    onClick: () -> Unit,
+) = RemoteRow(
+    icon = Icons.Rounded.PhoneAndroid,
+    title = if (active) "Independent mode" else "Play separately on this phone",
+    subtitle = when {
+        active -> "Playing separately from PC · tap to turn off"
+        activePcName != null -> "Keep $activePcName playing · play another song here"
+        else -> "Keep PC and phone on separate queues"
+    },
+    active = active,
+    allowClickWhenActive = true,
     onClick = onClick,
 )
 
@@ -388,6 +436,9 @@ private fun RemoteRow(
     subtitle: String,
     active: Boolean,
     onClick: () -> Unit,
+    allowClickWhenActive: Boolean = false,
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: (() -> Unit)? = null,
 ) {
     val haptics = rememberHaptics()
     Row(
@@ -398,7 +449,7 @@ private fun RemoteRow(
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-                enabled = !active,
+                enabled = !active || allowClickWhenActive,
             ) {
                 haptics.play(Haptic.Select)
                 onClick()
@@ -440,7 +491,32 @@ private fun RemoteRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        if (secondaryActionLabel != null && onSecondaryAction != null) {
+            Spacer(Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.12f))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) {
+                        haptics.play(Haptic.Select)
+                        onSecondaryAction()
+                    }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = secondaryActionLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = Color.White.copy(alpha = 0.92f),
+                    maxLines = 1,
+                )
+            }
+        }
         if (active) {
+            Spacer(Modifier.width(8.dp))
             Icon(
                 imageVector = Icons.Rounded.Check,
                 contentDescription = null,
@@ -460,6 +536,7 @@ private fun OutputRow(
     device: AudioOutputDevice,
     accountName: String?,
     onSelect: () -> Unit,
+    inactiveSubtitle: String? = null,
 ) {
     val haptics = rememberHaptics()
     val active = device.isActive
@@ -504,12 +581,15 @@ private fun OutputRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (active) {
+            val rowSubtitle = if (active) stringResource(Res.string.audio_output_playing) else inactiveSubtitle
+            if (rowSubtitle != null) {
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = stringResource(Res.string.audio_output_playing),
+                    text = rowSubtitle,
                     style = MaterialTheme.typography.labelMedium,
                     color = Color.White.copy(alpha = 0.55f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }

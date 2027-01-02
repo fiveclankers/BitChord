@@ -7,6 +7,7 @@ import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.AudioQuality
 import com.music.bitchord.data.settings.DownloadQuality
+import com.music.bitchord.playback.MusicVideoAudioSync
 import com.music.bitchord.playback.StreamContainer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
@@ -600,10 +601,27 @@ object SourceResolver {
         playing: StreamFormat? = null,
         servedBy: String? = null,
     ): SourceStream? {
-        if (target.title.isBlank() || target.durationSec == null || target.isVideo) return null
+        if (target.title.isBlank() || target.durationSec == null) return null
+        if (target.isVideo &&
+            (target.artist.isBlank() || MusicVideoAudioSync.isUnsafeVideoTitle(target.title))
+        ) {
+            return null
+        }
         val request = requestForNow()
         val active = SourceRegistry.activeForPlayback()
         val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return null
+        val eligibleSources = rankedAbove(youtube.configId, active)
+            .filterNot { it.configId == servedBy }
+            .let { ranked ->
+                // Music videos upgrade from user-added catalogues (addons / custom modules);
+                // acoustic sync verification in PlaybackService proves timing before any swap.
+                if (target.isVideo) {
+                    ranked.filter { it.kind == SourceKind.ADDON || it.kind == SourceKind.CUSTOM_MODULE }
+                } else {
+                    ranked
+                }
+            }
+        if (eligibleSources.isEmpty()) return null
         // Every source gets asked, whether or not it can serve lossless, and
         // they are asked at once.
         //
@@ -633,7 +651,7 @@ object SourceResolver {
         // and the seam then landed mid-song rather than near its start. Raced,
         // the same swap happens inside a second.
         val (source, chosen) = bestAcross(
-            rankedAbove(youtube.configId, active).filterNot { it.configId == servedBy },
+            eligibleSources,
             target,
             request,
             waitForAll = true,
@@ -1016,6 +1034,18 @@ object SourceResolver {
         SourceRegistry.activeForPlayback().indexOfFirst { it.kind == SourceKind.YOUTUBE } > 0
 
     /**
+     * Whether any user-added catalogue (addon or custom module) outranks
+     * YouTube right now and can supply matched upgraded audio for a music video.
+     */
+    fun canUpgradeVideoAudio(): Boolean {
+        val active = SourceRegistry.activeForPlayback()
+        val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return false
+        return rankedAbove(youtube.configId, active).any {
+            it.kind == SourceKind.ADDON || it.kind == SourceKind.CUSTOM_MODULE
+        }
+    }
+
+    /**
      * The sources ranked above [configId], in order.
      *
      * A config that isn't in [active] ranks last: it is disabled or incomplete,
@@ -1233,8 +1263,9 @@ object SourceResolver {
             // A strict search against no runtime at all is an empty one — see
             // [strictLength] — so with nothing to measure by, it is not strict.
             val strict = strictLength && matchOn.durationSec != null
-            var matches = TrackMatcher.ranked(candidates, matchOn)
-            if (requireSharedArtist) {
+            val pool = if (matchOn.isVideo) candidates.filterNot { it.isVideo } else candidates
+            var matches = TrackMatcher.ranked(pool, matchOn)
+            if (requireSharedArtist || matchOn.isVideo) {
                 matches = matches.filter { TrackMatcher.sharesArtist(matchOn.artist, it.artist) }
             }
             // JioSaavn can return different audio under the same title and
@@ -1268,8 +1299,25 @@ object SourceResolver {
             // nothing else is worth cutting a listener's audio for — or filing
             // on their device under the name of the track they asked for.
             if (strict) {
-                val (sameLength, otherLength) = matches.partition {
-                    TrackMatcher.withinSeconds(it, matchOn, driftSec)
+                val (sameLength, otherLength) = if (matchOn.isVideo) {
+                    // Music videos may carry visual intros/outros up to 90s longer
+                    // than the studio master, while studio audio may not outrun the
+                    // video past the sync margin. Beyond tight runtime agreement,
+                    // require an exact official recording title + version match so
+                    // loose substring hits never enter acoustic verification.
+                    matches.partition { candidate ->
+                        val gotSec = TrackMatcher.secondsOf(candidate.durationText)
+                        if (!MusicVideoAudioSync.isVideoDurationCompatible(matchOn.durationSec, gotSec)) {
+                            false
+                        } else {
+                            TrackMatcher.withinSeconds(candidate, matchOn, driftSec) ||
+                                TrackMatcher.bestOfficialAudioForVideo(listOf(candidate), matchOn) != null
+                        }
+                    }
+                } else {
+                    matches.partition {
+                        TrackMatcher.withinSeconds(it, matchOn, driftSec)
+                    }
                 }
                 // Named rather than dropped silently: a copy refused for its
                 // length reads in the log exactly like a source that never had
@@ -1278,7 +1326,11 @@ object SourceResolver {
                     TrackLog.d(
                         TAG,
                         "${source.displayName}: ${otherLength.size} match(es) for '${matchOn.title}' outside " +
-                            "±${driftSec}s of ${matchOn.durationSec}s: " +
+                            if (matchOn.isVideo) {
+                                "video sync bounds of ${matchOn.durationSec}s: "
+                            } else {
+                                "±${driftSec}s of ${matchOn.durationSec}s: "
+                            } +
                             otherLength.joinToString { "'${it.title}' ${it.durationText ?: "?"}" },
                     )
                 }

@@ -7,7 +7,9 @@ import android.util.Log
 import androidx.media3.common.util.UnstableApi
 import com.music.bitchord.data.TrackLog
 import com.music.bitchord.data.model.Song
+import com.music.bitchord.data.model.VersionTimeMap
 import com.music.bitchord.playback.AudioCache
+import com.music.bitchord.playback.MusicVideoAudioSync
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -16,6 +18,7 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -296,9 +299,171 @@ object VersionAudioAligner {
     }
 
     /**
+     * Measures acoustic sync evidence between a YouTube music video's audio
+     * ([ytSource]) and a candidate upgraded audio stream ([candidateHandle]),
+     * verifying both the opening window and (when required) a mid/late window
+     * to reject live takes, remixes, tempo drift, and unmapped mid-song skits.
+     */
+    internal suspend fun measureVideoAudioSync(
+        ytSource: MediaDataSource,
+        candidateHandle: RemoteAudioDataSource.SyncAudioHandle,
+        videoDurationMs: Long,
+        candidateDurationMs: Long,
+        title: String,
+        officialTimeMap: VersionTimeMap? = null,
+        officialAudioDurationMs: Long? = null,
+    ): MusicVideoAudioSync.SyncDecision = withContext(Dispatchers.IO) {
+        if (MusicVideoAudioSync.isUnsafeVideoTitle(title)) {
+            return@withContext MusicVideoAudioSync.SyncDecision.Rejected("unsafe_video_title")
+        }
+        val vidDurSec = videoDurationMs / 1000.0
+        val candDurSec = candidateDurationMs / 1000.0
+        if (vidDurSec <= 0.0 || candDurSec <= 0.0) {
+            return@withContext MusicVideoAudioSync.SyncDecision.Rejected("unknown_duration")
+        }
+
+        val extraVideoLeadSec = ((videoDurationMs - candidateDurationMs).coerceAtLeast(0L) / 1000.0)
+            .coerceIn(0.0, 50.0)
+        val ytOpenEndSec = min(vidDurSec, 50.0 + extraVideoLeadSec)
+        val candOpenEndSec = min(candDurSec, 50.0)
+        val openMaxLagSec = min(75.0, max(25.0, extraVideoLeadSec + 20.0))
+
+        val (ytOpenDecode, candOpenDecode) = coroutineScope {
+            val yt = async(Dispatchers.IO) {
+                AudioDecoder.decodeRegion(ytSource, 0.0, ytOpenEndSec)
+            }
+            val cand = async(Dispatchers.IO) {
+                AudioDecoder.decodeRegion(candidateHandle.openingSource, 0.0, candOpenEndSec)
+            }
+            yt.await() to cand.await()
+        }
+
+        if (ytOpenDecode == null || candOpenDecode == null) {
+            return@withContext MusicVideoAudioSync.SyncDecision.Rejected("decode_opening_failed")
+        }
+        val (ytOpenPcm, ytOpenStartSec) = ytOpenDecode
+        val (candOpenPcm, candOpenStartSec) = candOpenDecode
+        if (ytOpenPcm.samples.isEmpty() || candOpenPcm.samples.isEmpty()) {
+            return@withContext MusicVideoAudioSync.SyncDecision.Rejected("empty_opening_pcm")
+        }
+
+        val ytOpenEnv = computeEnergyEnvelope(ytOpenPcm.samples, ytOpenPcm.sampleRate)
+        val candOpenEnv = computeEnergyEnvelope(candOpenPcm.samples, candOpenPcm.sampleRate)
+        val openCorr = crossCorrelateDetailed(
+            sourceEnv = ytOpenEnv,
+            targetEnv = candOpenEnv,
+            maxLagSec = openMaxLagSec,
+            minOverlapSec = MusicVideoAudioSync.MIN_OPENING_OVERLAP_SEC,
+        )
+        val openOffsetMs = (openCorr.lagFrames * HOP_MS).toLong() +
+            ((candOpenStartSec - ytOpenStartSec) * 1000.0).toLong()
+        val openingRefVideoMs = max(0L, -openOffsetMs)
+        val openingMeasurement = MusicVideoAudioSync.WindowMeasurement(
+            offsetMs = openOffsetMs,
+            confidence = openCorr.confidence,
+            secondPeakConfidence = openCorr.secondPeakConfidence,
+            overlapSec = openCorr.overlapFrames * HOP_MS / 1000.0,
+            pinnedToEdge = openCorr.lagFrames == openCorr.floor || openCorr.lagFrames == openCorr.ceiling,
+            referenceVideoMs = openingRefVideoMs,
+        )
+
+        val multiSegmentMap = officialTimeMap?.takeIf { map ->
+            map.segments.size > 1 &&
+                officialAudioDurationMs != null &&
+                abs(officialAudioDurationMs - candidateDurationMs) <= MusicVideoAudioSync.OFFICIAL_AUDIO_DURATION_TOLERANCE_MS
+        }
+
+        val needsVerify = multiSegmentMap != null ||
+            MusicVideoAudioSync.requiresSecondWindow(videoDurationMs, candidateDurationMs, openOffsetMs)
+
+        var verifyMeasurement: MusicVideoAudioSync.WindowMeasurement? = null
+        if (needsVerify &&
+            !openingMeasurement.pinnedToEdge &&
+            openingMeasurement.confidence >= MusicVideoAudioSync.MIN_OPENING_CONFIDENCE &&
+            openingMeasurement.overlapSec >= MusicVideoAudioSync.MIN_OPENING_OVERLAP_SEC
+        ) {
+            val verifyLenSec = 25.0
+            val candVerifyStartSec = if (multiSegmentMap != null) {
+                val lateSeg = multiSegmentMap.segments.last()
+                val midMs = lateSeg.toStartMs + (lateSeg.durationMs / 3L)
+                (midMs / 1000.0).coerceIn(0.0, max(0.0, candDurSec - verifyLenSec))
+            } else {
+                min(
+                    max(candOpenEndSec - 5.0, candDurSec * 0.55),
+                    max(0.0, candDurSec - verifyLenSec - 2.0),
+                )
+            }
+            val candVerifyEndSec = min(candDurSec, candVerifyStartSec + verifyLenSec)
+            val predictedVidStartSec = if (multiSegmentMap != null) {
+                multiSegmentMap.inverted().map((candVerifyStartSec * 1000.0).toLong()) / 1000.0
+            } else {
+                candVerifyStartSec - (openOffsetMs / 1000.0)
+            }
+            val ytVerifyStartSec = (predictedVidStartSec - 6.0).coerceIn(0.0, max(0.0, vidDurSec - 10.0))
+            val ytVerifyEndSec = (predictedVidStartSec + verifyLenSec + 6.0).coerceAtMost(vidDurSec)
+
+            if (candVerifyEndSec - candVerifyStartSec >= MusicVideoAudioSync.MIN_VERIFY_OVERLAP_SEC &&
+                ytVerifyEndSec - ytVerifyStartSec >= MusicVideoAudioSync.MIN_VERIFY_OVERLAP_SEC
+            ) {
+                val candVerifyDs = candidateHandle.verifySource(candVerifyStartSec, candVerifyEndSec)
+                val closeVerifyDs = candVerifyDs != null && candVerifyDs !== candidateHandle.openingSource
+                try {
+                    if (candVerifyDs != null) {
+                        val (ytVerDecode, candVerDecode) = coroutineScope {
+                            val yt = async(Dispatchers.IO) {
+                                AudioDecoder.decodeRegion(ytSource, ytVerifyStartSec, ytVerifyEndSec)
+                            }
+                            val cand = async(Dispatchers.IO) {
+                                AudioDecoder.decodeRegion(candVerifyDs, candVerifyStartSec, candVerifyEndSec)
+                            }
+                            yt.await() to cand.await()
+                        }
+                        if (ytVerDecode != null && candVerDecode != null) {
+                            val (ytVerPcm, ytVerStartSec) = ytVerDecode
+                            val (candVerPcm, candVerStartSec) = candVerDecode
+                            if (ytVerPcm.samples.isNotEmpty() && candVerPcm.samples.isNotEmpty()) {
+                                val ytVerEnv = computeEnergyEnvelope(ytVerPcm.samples, ytVerPcm.sampleRate)
+                                val candVerEnv = computeEnergyEnvelope(candVerPcm.samples, candVerPcm.sampleRate)
+                                val verCorr = crossCorrelateDetailed(
+                                    sourceEnv = ytVerEnv,
+                                    targetEnv = candVerEnv,
+                                    maxLagSec = 10.0,
+                                    minOverlapSec = MusicVideoAudioSync.MIN_VERIFY_OVERLAP_SEC,
+                                )
+                                val verOffsetMs = (verCorr.lagFrames * HOP_MS).toLong() +
+                                    ((candVerStartSec - ytVerStartSec) * 1000.0).toLong()
+                                verifyMeasurement = MusicVideoAudioSync.WindowMeasurement(
+                                    offsetMs = verOffsetMs,
+                                    confidence = verCorr.confidence,
+                                    secondPeakConfidence = verCorr.secondPeakConfidence,
+                                    overlapSec = verCorr.overlapFrames * HOP_MS / 1000.0,
+                                    pinnedToEdge = verCorr.lagFrames == verCorr.floor || verCorr.lagFrames == verCorr.ceiling,
+                                    referenceVideoMs = (predictedVidStartSec * 1000.0).toLong().coerceAtLeast(0L),
+                                )
+                            }
+                        }
+                    }
+                } finally {
+                    if (closeVerifyDs) safeClose(candVerifyDs)
+                }
+            }
+        }
+
+        MusicVideoAudioSync.evaluateSync(
+            title = title,
+            videoDurationMs = videoDurationMs,
+            candidateDurationMs = candidateDurationMs,
+            opening = openingMeasurement,
+            verification = verifyMeasurement,
+            officialTimeMap = officialTimeMap,
+            officialAudioDurationMs = officialAudioDurationMs,
+        )
+    }
+
+    /**
      * Computes RMS energy envelope over sliding windows.
      */
-    private fun computeEnergyEnvelope(
+    internal fun computeEnergyEnvelope(
         samples: FloatArray,
         sampleRate: Double,
         hopMs: Double = HOP_MS,
@@ -333,6 +498,20 @@ object VersionAudioAligner {
     data class Correlation(val lagFrames: Int, val confidence: Double, val floor: Int, val ceiling: Int)
 
     /**
+     * Extended cross-correlation summary including the best off-peak
+     * correlation (outside [distinctPeakExclusionSec]) and overlap length,
+     * used to distinguish a genuine recording lock from flat/ambiguous noise.
+     */
+    data class DetailedCorrelation(
+        val lagFrames: Int,
+        val confidence: Double,
+        val secondPeakConfidence: Double?,
+        val overlapFrames: Int,
+        val floor: Int,
+        val ceiling: Int,
+    )
+
+    /**
      * Normalized cross-correlation between source envelope and target envelope.
      * Returns the best lag in frames, its confidence, and the lag range searched.
      * Positive lag means target event occurs later than source event (target = source + lag).
@@ -350,17 +529,52 @@ object VersionAudioAligner {
         hopMs: Double = HOP_MS,
         maxLagSec: Double = MAX_LAG_SECONDS,
     ): Correlation {
-        if (sourceEnv.isEmpty() || targetEnv.isEmpty()) return Correlation(0, 0.0, 0, 0)
+        val detailed = crossCorrelateDetailed(
+            sourceEnv = sourceEnv,
+            targetEnv = targetEnv,
+            hopMs = hopMs,
+            maxLagSec = maxLagSec,
+            minOverlapSec = 3.0,
+        )
+        return Correlation(
+            lagFrames = detailed.lagFrames,
+            confidence = detailed.confidence,
+            floor = detailed.floor,
+            ceiling = detailed.ceiling,
+        )
+    }
+
+    /**
+     * Detailed normalized cross-correlation returning peak confidence, best
+     * off-peak correlation outside [distinctPeakExclusionSec], overlap length,
+     * and searchable lag bounds.
+     */
+    fun crossCorrelateDetailed(
+        sourceEnv: FloatArray,
+        targetEnv: FloatArray,
+        hopMs: Double = HOP_MS,
+        maxLagSec: Double = MAX_LAG_SECONDS,
+        minOverlapSec: Double = 3.0,
+        distinctPeakExclusionSec: Double = 1.5,
+    ): DetailedCorrelation {
+        if (sourceEnv.isEmpty() || targetEnv.isEmpty()) {
+            return DetailedCorrelation(0, 0.0, null, 0, 0, 0)
+        }
 
         val maxLagFrames = (maxLagSec * 1000.0 / hopMs).toInt()
-        val minOverlapFrames = (3.0 * 1000.0 / hopMs).toInt() // At least 3 seconds overlap
+        val minOverlapFrames = max(1, (minOverlapSec * 1000.0 / hopMs).toInt())
+        val exclusionFrames = max(1, (distinctPeakExclusionSec * 1000.0 / hopMs).toInt())
 
         var bestLag = 0
         var bestCorrelation = -1.0
+        var bestOverlap = 0
 
         // lag d means targetEnv[i + d] corresponds to sourceEnv[i]
         val minLag = max(-maxLagFrames, -(sourceEnv.size - minOverlapFrames))
         val maxLag = min(maxLagFrames, targetEnv.size - minOverlapFrames)
+        if (minLag > maxLag) {
+            return DetailedCorrelation(0, -1.0, null, 0, minLag, maxLag)
+        }
 
         val crossTerms = crossTermsByLag(sourceEnv, targetEnv)
 
@@ -378,6 +592,9 @@ object VersionAudioAligner {
             tgtPrefix[i + 1] = tgtPrefix[i] + v
             tgtSqPrefix[i + 1] = tgtSqPrefix[i] + v * v
         }
+
+        val span = maxLag - minLag + 1
+        val corrByLag = DoubleArray(span) { Double.NaN }
 
         for (lag in minLag..maxLag) {
             val srcStart = max(0, -lag)
@@ -401,14 +618,32 @@ object VersionAudioAligner {
             val denom = sqrt(denSrc * denTgt)
             if (denom > 1e-6) {
                 val r = num / denom
+                corrByLag[lag - minLag] = r
                 if (r > bestCorrelation) {
                     bestCorrelation = r
                     bestLag = lag
+                    bestOverlap = overlapLen
                 }
             }
         }
 
-        return Correlation(bestLag, bestCorrelation, minLag, maxLag)
+        var secondBest = Double.NEGATIVE_INFINITY
+        for (lag in minLag..maxLag) {
+            if (abs(lag - bestLag) <= exclusionFrames) continue
+            val r = corrByLag[lag - minLag]
+            if (!r.isNaN() && r > secondBest) {
+                secondBest = r
+            }
+        }
+
+        return DetailedCorrelation(
+            lagFrames = bestLag,
+            confidence = bestCorrelation,
+            secondPeakConfidence = secondBest.takeIf { it > Double.NEGATIVE_INFINITY },
+            overlapFrames = bestOverlap,
+            floor = minLag,
+            ceiling = maxLag,
+        )
     }
 
     /**

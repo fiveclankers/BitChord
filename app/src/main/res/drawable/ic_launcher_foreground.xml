@@ -1,11 +1,6 @@
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp" android:height="108dp"
-    android:viewportWidth="108" android:viewportHeight="108">
-    <group android:translateX="30" android:translateY="30">
-        <path android:strokeColor="#91F5CF" android:strokeWidth="8"
-            android:strokeLineCap="round" android:strokeLineJoin="round"
-            android:fillColor="@android:color/transparent"
-            android:pathData="M6,42 L20,10 C21.5,6 26.5,6 28,10 L42,42" />
-        <path android:fillColor="#91F5CF" android:pathData="M24,29 a5.5,5.5 0,1 0,0.01,0 Z" />
-    </group>
-</vector>
+<?xml version="1.0" encoding="utf-8"?>
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:insetLeft="18%" android:insetRight="18%"
+    android:insetTop="16%" android:insetBottom="20%">
+    <bitmap android:src="@drawable/ic_launcher_aria" android:gravity="fill" android:filter="true" />
+</inset>

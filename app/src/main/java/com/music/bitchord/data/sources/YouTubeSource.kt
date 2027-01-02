@@ -70,6 +70,8 @@ class YouTubeSource(
      */
     override suspend fun stream(trackId: String, request: StreamRequest): SourceStream? {
         val url = StreamResolver.resolve(trackId)
-        return SourceStream(url = url, format = StreamFormat(codec = "opus"))
+        // Matched handoffs use this path instead of the ordinary YouTube resolver.
+        // Preserve the client headers and let the decoder identify the actual codec.
+        return SourceStream(url = url, headers = StreamResolver.mediaHeadersFor(url))
     }
 }

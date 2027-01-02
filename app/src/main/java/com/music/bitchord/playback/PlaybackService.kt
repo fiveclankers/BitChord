@@ -8,6 +8,7 @@ import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
 import android.media.audiofx.AudioEffect
 import android.net.ConnectivityManager
@@ -109,6 +110,7 @@ import com.music.bitchord.data.listentogether.partyUpcomingAfter
 import com.music.bitchord.data.navidrome.NavidromeClient
 import com.music.bitchord.data.navidrome.NavidromeConfig
 import com.music.bitchord.data.navidrome.NavidromeIndex
+import com.music.bitchord.data.navidrome.NavidromeMatch
 import com.music.bitchord.data.navidrome.NavidromeMatchKind
 import com.music.bitchord.data.navidrome.NavidromeProbe
 import com.music.bitchord.data.navidrome.NavidromeRouteTelemetry
@@ -184,6 +186,7 @@ import com.music.bitchord.data.sources.SourceStream
 import com.music.bitchord.data.sources.StreamFormat
 import com.music.bitchord.data.sources.TrackMatcher
 import com.music.bitchord.playback.smart.AutomixAnalysisSource
+import com.music.bitchord.playback.smart.RemoteAudioDataSource
 import com.music.bitchord.playback.smart.VersionAudioAligner
 import com.music.bitchord.ui.player.KaraokeStatus
 import com.music.bitchord.ui.haptics.Haptic
@@ -1121,6 +1124,8 @@ class PlaybackService : MediaLibraryService() {
     private var scrobbleTickJob: Job? = null
     private val navidromeTelemetryByMediaId = ConcurrentHashMap<String, NavidromeRouteTelemetry>()
     private val navidromeScrobbleInFlight = ConcurrentHashMap.newKeySet<String>()
+    private val pendingNavidromeUpgrades = ConcurrentHashMap<String, Pair<NavidromeStreamPlan, NavidromeMatch>>()
+    private val forcedNavidromePlans = ConcurrentHashMap<String, Pair<NavidromeStreamPlan, NavidromeMatch>>()
     @Volatile
     private var currentPlaybackMediaId: String? = null
 
@@ -1812,6 +1817,18 @@ class PlaybackService : MediaLibraryService() {
             publishNerdStats()
             currentAudioInputFormat = format
             applyOutputRoute()
+            // Cached or prefetched tracks wait for the decoder to settle before
+            // [adoptCachedTrack] can measure what is actually playing. Triggering
+            // the second look here avoids sitting on prefetched Opus waiting for
+            // the periodic progress poll.
+            val activePlayer = player
+            if (activePlayer != null &&
+                audioFormatFor != null &&
+                activePlayer.currentMediaItem?.mediaId == audioFormatFor &&
+                activePlayer.isPlaying
+            ) {
+                lookForBetterCopy(activePlayer)
+            }
         }
 
         /**
@@ -2047,6 +2064,7 @@ class PlaybackService : MediaLibraryService() {
                 }
         }
 
+        val cacheBypassedResolver = ThreadLocal<Boolean>()
         val streamResolver = ResolvingDataSource.Resolver { dataSpec ->
             // Which track everything below is for, said once, because none of
             // it would otherwise know: this runs on ExoPlayer's loader thread
@@ -2253,6 +2271,14 @@ class PlaybackService : MediaLibraryService() {
                                 .setHttpRequestHeaders(emptyMap())
                                 .build()
                         }
+                        is ApplePlaybackBridge.PinnedRendition.Addon -> if (!directYoutube) {
+                            NerdStats.onSourceStream(mediaId, pinned.stream.format, pinned.name)
+                            NerdStats.recordSource(mediaId, pinned.name)
+                            return@Resolver dataSpec.buildUpon()
+                                .setUri(Uri.parse(pinned.stream.url))
+                                .setHttpRequestHeaders(pinned.stream.headers)
+                                .build()
+                        }
                         is ApplePlaybackBridge.PinnedRendition.YouTubeFallback -> {
                             NavidromePlaybackBridge.clearMatch(mediaId)
                             NerdStats.onSourceStream(mediaId, pinned.format, "YouTube")
@@ -2265,18 +2291,11 @@ class PlaybackService : MediaLibraryService() {
                         null -> Unit
                     }
                 }
-                // Clear any stale Navidrome confirmation before resolving fresh so
-                // scrobbling/dedupe never attributes a probe or fallback to Navidrome.
+                // A fresh resolution supersedes any earlier pin, even when every
+                // candidate fails. An Apple handoff is independent of YouTube upgrades.
                 NavidromePlaybackBridge.clearMatch(mediaId)
-                if (directYoutube) {
-                    ApplePlaybackBridge.clearPin(mediaId)
-                }
-                // 1. Navidrome > Apple Music > YouTube when Navidrome is online & matches.
-                if (!directYoutube &&
-                    NavidromeConfig.isConfigured() &&
-                    NavidromeConfig.enabled.value &&
-                    NavidromeConfig.preferOwnedOnYouTube.value
-                ) {
+                ApplePlaybackBridge.clearPin(mediaId)
+                if (!directYoutube && NavidromeConfig.isConfigured() && NavidromeConfig.enabled.value) {
                     val match = NavidromeIndex.match(
                         title = target.title,
                         artist = target.artist,
@@ -2334,9 +2353,37 @@ class PlaybackService : MediaLibraryService() {
                         }
                     }
                 }
-                // 2. Local MusicKit Android playback is unavailable in this build ->
-                // 3. Graceful fallback to YouTube Music.
+                // The desktop hands us an identity and playback position, not an Apple
+                // stream. Respect the user's ranked add-ons before the YouTube fallback.
                 NavidromePlaybackBridge.clearMatch(mediaId)
+                val addons = if (directYoutube || target.durationSec == null || target.isVideo) {
+                    emptyList()
+                } else SourceResolver.directAddons()
+                if (addons.isNotEmpty()) {
+                    val match = runBlocking(about) {
+                        withTimeoutOrNull(2_500L) {
+                            SourceResolver.bestAcross(
+                                addons, target, SourceResolver.requestForNow(),
+                                strictLength = true, requireSharedArtist = true,
+                                checkFileLength = true,
+                            )
+                        }
+                    }
+                    if (match != null) {
+                        val (source, stream) = match
+                        val name = source.displayName
+                        ApplePlaybackBridge.pinAddon(mediaId, stream, name)
+                        NerdStats.onSourceStream(mediaId, stream.format, name)
+                        NerdStats.recordSource(mediaId, name)
+                        ApplePlaybackBridge.publishTelemetry(
+                            AppleRouteTelemetry(mediaId, name, "This phone", "Matched from Apple Music", true),
+                        )
+                        return@Resolver dataSpec.buildUpon()
+                            .setUri(Uri.parse(stream.url))
+                            .setHttpRequestHeaders(stream.headers)
+                            .build()
+                    }
+                }
                 val fallback = if (fallbackYoutubeId != null) {
                     val directUrl = try {
                         runBlocking(about) {
@@ -2397,7 +2444,7 @@ class PlaybackService : MediaLibraryService() {
                 ApplePlaybackBridge.publishTelemetry(
                     AppleRouteTelemetry(
                         mediaId = mediaId,
-                        route = "YouTube Music (Phone fallback — Navidrome/YouTube only)",
+                        route = "YouTube Music (phone fallback)",
                         playbackTarget = "This phone",
                         detail = "Use paired Sonora PC for desktop Apple Music playback",
                         fallbackUsed = true,
@@ -2481,7 +2528,11 @@ class PlaybackService : MediaLibraryService() {
             if (dataSpec.uri.getQueryParameter(DIRECT_YOUTUBE_PARAMETER) == "1") {
                 QualityUpgrade.forget(videoId)
                 StreamChoice.forget(videoId)
+                MusicVideoAudioSync.clearActive(videoId)
+                pendingNavidromeUpgrades.remove(videoId)
+                forcedNavidromePlans.remove(videoId)
                 NavidromePlaybackBridge.clearMatch(videoId)
+                NavidromePlaybackBridge.clearPin(videoId)
                 publishNavidromeTelemetry(
                     videoId,
                     NavidromeRouteTelemetry(
@@ -2539,11 +2590,22 @@ class PlaybackService : MediaLibraryService() {
                 // the lossy stream still coming out of the speaker. The real
                 // open, moments later, records it.
                 val proving = QualityUpgrade.isAuditioning(videoId)
-                val sourceName = upgraded.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
-                    ?: "Upgrade"
+                val isNavidromeUpgrade = upgraded.sourceConfigId == QualityUpgrade.NAVIDROME_SOURCE_ID
+                val sourceName = if (isNavidromeUpgrade) {
+                    (forcedNavidromePlans[videoId] ?: pendingNavidromeUpgrades[videoId])
+                        ?.first
+                        ?.let(::navidromeSourceLabel)
+                        ?: "Navidrome"
+                } else {
+                    upgraded.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
+                        ?: "Upgrade"
+                }
                 if (!proving) {
                     NerdStats.onSourceStream(videoId, upgraded.format, sourceName)
                     NerdStats.recordSource(videoId, sourceName)
+                    if (isNavidromeUpgrade) {
+                        navidromeTelemetryByMediaId[videoId]?.let { publishNavidromeTelemetry(videoId, it) }
+                    }
                 }
                 // Logged because the alternative — a swap that silently never
                 // reached its stream — is indistinguishable in the logs from
@@ -2602,84 +2664,95 @@ class PlaybackService : MediaLibraryService() {
                     null -> Unit
                 }
             }
-            StreamChoice.of(videoId)?.let { serving ->
-                // What the stream claims to be, restated on every open rather
-                // than only on the one that chose it.
-                //
-                // The race below is what used to report this, and it was enough
-                // while the race was the only way a substitution could be made.
-                // Read-ahead now pins one before the track is reached, so a
-                // warmed track arrives *here* on its very first open and never
-                // reaches the race at all — leaving the player with a 320kbps
-                // stream and nothing on record saying so, and the quality badge
-                // reading blank until the decoder got far enough to measure it
-                // for itself.
-                //
-                // Only when the format states something. A plain YouTube choice
-                // is remembered with an empty one, and writing that over a
-                // claim some other path made would be worse than saying nothing.
-                val isNavidrome = NavidromePlaybackBridge.isConfirmedNavidromeStream(videoId)
-                val sourceName = if (isNavidrome) {
-                    NerdStats.exactSourceFor(videoId) ?: "Navidrome"
-                } else {
-                    serving.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
-                        ?: if (StreamChoice.isSubstitute(videoId)) "Module" else "YouTube"
-                }
-                if (serving.format != StreamFormat()) {
-                    NerdStats.onSourceStream(videoId, serving.format, sourceName)
-                }
-                NerdStats.recordSource(videoId, sourceName)
-                if (isNavidrome) {
-                    navidromeTelemetryByMediaId[videoId]?.let { publishNavidromeTelemetry(videoId, it) }
+            val cacheBypassed = cacheBypassedResolver.get() == true
+            val skipStaleYouTubeChoiceForFreshNavidrome = cacheBypassed &&
+                dataSpec.position == 0L &&
+                !StreamChoice.isSubstitute(videoId) &&
+                !NavidromePlaybackBridge.isConfirmedNavidromeStream(videoId)
+            if (!skipStaleYouTubeChoiceForFreshNavidrome) {
+                StreamChoice.of(videoId)?.let { serving ->
+                    // What the stream claims to be, restated on every open rather
+                    // than only on the one that chose it.
+                    //
+                    // The race below is what used to report this, and it was enough
+                    // while the race was the only way a substitution could be made.
+                    // Read-ahead now pins one before the track is reached, so a
+                    // warmed track arrives *here* on its very first open and never
+                    // reaches the race at all — leaving the player with a 320kbps
+                    // stream and nothing on record saying so, and the quality badge
+                    // reading blank until the decoder got far enough to measure it
+                    // for itself.
+                    //
+                    // Only when the format states something. A plain YouTube choice
+                    // is remembered with an empty one, and writing that over a
+                    // claim some other path made would be worse than saying nothing.
+                    val isNavidrome = NavidromePlaybackBridge.isConfirmedNavidromeStream(videoId)
+                    val sourceName = if (isNavidrome) {
+                        NerdStats.exactSourceFor(videoId) ?: "Navidrome"
+                    } else {
+                        serving.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
+                            ?: if (StreamChoice.isSubstitute(videoId)) "Module" else "YouTube"
+                    }
+                    if (serving.format != StreamFormat()) {
+                        NerdStats.onSourceStream(videoId, serving.format, sourceName)
+                    }
+                    NerdStats.recordSource(videoId, sourceName)
+                    if (isNavidrome) {
+                        navidromeTelemetryByMediaId[videoId]?.let { publishNavidromeTelemetry(videoId, it) }
+                        return@Resolver dataSpec.buildUpon()
+                            .setUri(Uri.parse(serving.url))
+                            .setHttpRequestHeaders(serving.headers)
+                            .build()
+                    }
+                    // Read-ahead can pin JioSaavn's quick 320kbps answer — or a bare
+                    // YouTube Opus prefetch from Mixes — before this track becomes
+                    // current. Neither is the final quality verdict: arm the second
+                    // look here so prefetched tracks do not stay stuck on Opus.
+                    if (!DirectSourceGate.isActive() &&
+                        StreamChoice.isSubstitute(videoId) &&
+                        serving.format.isLossless != true &&
+                        QualityUpgrade.couldStillUpgrade(videoId, dataSpec.uri)
+                    ) {
+                        val pending = QualityUpgrade.settledForLess(
+                            mediaId = videoId,
+                            target = SourceResolver.targetIn(dataSpec.uri),
+                            playing = serving.format,
+                            servedBy = serving.sourceConfigId,
+                            isrc = dataSpec.uri.getQueryParameter(TRACK_ISRC_PARAM),
+                        )
+                        if (!pending) NerdStats.onLosslessRaceEnd(videoId)
+                    } else if (!StreamChoice.isSubstitute(videoId) &&
+                        QualityUpgrade.couldStillUpgrade(videoId, dataSpec.uri)
+                    ) {
+                        val pending = QualityUpgrade.settledForLess(
+                            mediaId = videoId,
+                            target = SourceResolver.targetIn(dataSpec.uri),
+                            playing = youtubeOpusFloor(NerdStats.pickedBitrateKbps(videoId)),
+                            isrc = dataSpec.uri.getQueryParameter(TRACK_ISRC_PARAM),
+                        )
+                        if (!pending) NerdStats.onLosslessRaceEnd(videoId)
+                    }
                     return@Resolver dataSpec.buildUpon()
                         .setUri(Uri.parse(serving.url))
                         .setHttpRequestHeaders(serving.headers)
                         .build()
                 }
-                // Read-ahead can pin JioSaavn's quick 320kbps answer before
-                // this track becomes current.  It is the right answer for an
-                // immediate start, but it is not the final quality verdict:
-                // returning here used to bypass [resolveWithModulePriority],
-                // the only path which calls [QualityUpgrade.settledForLess].
-                // Consequently a warmed track displayed its high-quality
-                // source but never kept the upgrading state or asked the
-                // module for its lossless copy.
-                //
-                // Only substituted, non-lossless choices need this. A pinned
-                // YouTube URL has no source result to promote, and a lossless
-                // module result already satisfies the request.
-                // Direct Source Stream plays the addon's answer as final: no
-                // second look, no mid-song swap.
-                if (!DirectSourceGate.isActive() &&
-                    StreamChoice.isSubstitute(videoId) &&
-                    serving.format.isLossless != true &&
-                    QualityUpgrade.couldStillUpgrade(videoId, dataSpec.uri)
-                ) {
-                    val pending = QualityUpgrade.settledForLess(
-                        mediaId = videoId,
-                        target = SourceResolver.targetIn(dataSpec.uri),
-                        playing = serving.format,
-                        servedBy = serving.sourceConfigId,
-                    )
-                    if (!pending) NerdStats.onLosslessRaceEnd(videoId)
-                }
-                return@Resolver dataSpec.buildUpon()
-                    .setUri(Uri.parse(serving.url))
-                    .setHttpRequestHeaders(serving.headers)
-                    .build()
             }
             // Model 2: instant local-index match for YouTube Music tracks when
             // Navidrome is enabled and preferred. Guarded against videos,
-            // offline downloads, refused substitutes, and entries already
-            // partially cached as YouTube WebM.
+            // offline downloads, refused substitutes, and mid-stream YouTube
+            // cache continuations. A fresh open (position == 0) that already
+            // bypassed AudioCache can safely choose Navidrome even when Mixes
+            // read-ahead or Automix cached YouTube Opus earlier.
             val navidromeCacheKey = dataSpec.key ?: AudioCache.cacheKeyOf(dataSpec.uri)
+            val canBypassYouTubeCache = cacheBypassed && dataSpec.position == 0L
             val navidromeEligible = NavidromeConfig.isConfigured() &&
                 NavidromeConfig.enabled.value &&
                 NavidromeConfig.preferOwnedOnYouTube.value &&
                 dataSpec.uri.getQueryParameter("m") != "1" &&
                 Downloads.verifiedSavedUri(videoId) == null &&
                 !StreamChoice.substitutesRefused(videoId) &&
-                !AudioCache.heldByYouTube(navidromeCacheKey)
+                (canBypassYouTubeCache || !AudioCache.heldByYouTube(navidromeCacheKey))
             var navidromeMatchedOffline = false
             if (navidromeEligible) {
                 val target = SourceResolver.targetIn(dataSpec.uri)
@@ -2789,6 +2862,14 @@ class PlaybackService : MediaLibraryService() {
                 StreamChoice.remember(videoId, SourceStream(streamUrl, headers = headers), substituted = false)
                 if (navidromeMatchedOffline) {
                     NavidromePlaybackBridge.pinYouTubeFallback(videoId, streamUrl, headers)
+                } else if (QualityUpgrade.couldStillUpgrade(videoId, dataSpec.uri)) {
+                    val pending = QualityUpgrade.settledForLess(
+                        mediaId = videoId,
+                        target = SourceResolver.targetIn(dataSpec.uri),
+                        playing = youtubeOpusFloor(NerdStats.pickedBitrateKbps(videoId)),
+                        isrc = dataSpec.uri.getQueryParameter(TRACK_ISRC_PARAM),
+                    )
+                    if (!pending) NerdStats.onLosslessRaceEnd(videoId)
                 }
                 return@Resolver dataSpec.buildUpon()
                     .setUri(Uri.parse(streamUrl))
@@ -2821,7 +2902,8 @@ class PlaybackService : MediaLibraryService() {
                     val pending = QualityUpgrade.settledForLess(
                         mediaId = videoId,
                         target = SourceResolver.targetIn(dataSpec.uri),
-                        playing = NerdStats.pickedBitrateKbps(videoId)?.let { StreamFormat(kbps = it) },
+                        playing = youtubeOpusFloor(NerdStats.pickedBitrateKbps(videoId)),
+                        isrc = dataSpec.uri.getQueryParameter(TRACK_ISRC_PARAM),
                     )
                     if (!pending) NerdStats.onLosslessRaceEnd(videoId)
                 }
@@ -2834,6 +2916,7 @@ class PlaybackService : MediaLibraryService() {
                 resolveWithModulePriority(
                     videoId = videoId,
                     target = SourceResolver.targetIn(dataSpec.uri),
+                    isrc = dataSpec.uri.getQueryParameter(TRACK_ISRC_PARAM),
                 )
             }
             when (won) {
@@ -2878,7 +2961,7 @@ class PlaybackService : MediaLibraryService() {
         // well would not override that — OkHttpDataSource *appends* the
         // factory's agent after the request's, and the fetch would go out
         // carrying two contradictory User-Agent headers.
-        fun resolvingFactory(reopenManifests: Boolean) = ResolvingDataSource.Factory(
+        fun resolvingFactory(reopenManifests: Boolean, cacheBypassed: Boolean = false) = ResolvingDataSource.Factory(
             // Innermost, so it chunks the real googlevideo URL the resolver
             // above has already substituted in — see [ChunkedDataSource] for
             // why an open-ended read of one is worth avoiding.
@@ -2891,12 +2974,24 @@ class PlaybackService : MediaLibraryService() {
             // end of a `bitchord://` URI and nothing below it knows which
             // track's bytes it is fetching; this is the seam where both are in
             // hand. See [StreamContainer].
-            streamResolver.resolveDataSpec(dataSpec).also { resolved ->
+            val previousBypass = cacheBypassedResolver.get()
+            cacheBypassedResolver.set(cacheBypassed)
+            val resolvedSpec = try {
+                streamResolver.resolveDataSpec(dataSpec)
+            } finally {
+                if (previousBypass == null) {
+                    cacheBypassedResolver.remove()
+                } else {
+                    cacheBypassedResolver.set(previousBypass)
+                }
+            }
+            resolvedSpec.also { resolved ->
                 val resolvedUrl = resolved.uri.toString()
                 val mediaId = mediaIdIn(dataSpec.uri)
                 val skipSmartBuffer = dataSpec.uri.authority == "navidrome" ||
                     dataSpec.uri.authority == "apple" ||
-                    NavidromePlaybackBridge.isNavidromeStreamActive(mediaId)
+                    NavidromePlaybackBridge.isNavidromeStreamActive(mediaId) ||
+                    QualityUpgrade.forcedStream(dataSpec.uri)?.sourceConfigId == QualityUpgrade.NAVIDROME_SOURCE_ID
                 // The resolver seam is the one place where the virtual
                 // playback URI and the stream the player actually opens are
                 // both in hand. Smart Track Buffering copies exactly this
@@ -2969,40 +3064,54 @@ class PlaybackService : MediaLibraryService() {
             ) {
                 return false
             }
-            if (QualityUpgrade.forcedStream(uri) != null) return false
-            when (NavidromePlaybackBridge.pinnedRendition(videoId)) {
-                is NavidromePlaybackBridge.PinnedRendition.Navidrome -> return true
-                is NavidromePlaybackBridge.PinnedRendition.YouTubeFallback -> return false
-                null -> Unit
-            }
-            if (NavidromePlaybackBridge.isNavidromeStreamActive(videoId)) return true
-            if (StreamChoice.of(videoId) != null) return false
-            if (!NavidromeConfig.isConfigured() ||
-                !NavidromeConfig.enabled.value ||
-                !NavidromeConfig.preferOwnedOnYouTube.value ||
-                NavidromeProbe.status.value.state == ProbeState.OFFLINE ||
-                uri.getQueryParameter("m") == "1" ||
-                Downloads.verifiedSavedUri(videoId) != null ||
-                StreamChoice.substitutesRefused(videoId) ||
-                AudioCache.heldByYouTube(dataSpec.key ?: AudioCache.cacheKeyOf(uri))
+            val forced = QualityUpgrade.forcedStream(uri)
+            val pinned = NavidromePlaybackBridge.pinnedRendition(videoId)
+            val navidromeConfiguredAndPreferred = NavidromeConfig.isConfigured() &&
+                NavidromeConfig.enabled.value &&
+                NavidromeConfig.preferOwnedOnYouTube.value
+            val isVideo = uri.getQueryParameter("m") == "1"
+            val preliminary = shouldBypassCacheForFreshNavidrome(
+                position = dataSpec.position,
+                isVideo = isVideo,
+                isForcedUpgrade = forced != null,
+                isForcedNavidrome = forced?.sourceConfigId == QualityUpgrade.NAVIDROME_SOURCE_ID,
+                hasNavidromePin = pinned is NavidromePlaybackBridge.PinnedRendition.Navidrome,
+                hasYouTubeFallbackPin = pinned is NavidromePlaybackBridge.PinnedRendition.YouTubeFallback,
+                navidromeActive = NavidromePlaybackBridge.isNavidromeStreamActive(videoId),
+                streamChoiceIsSubstitute = StreamChoice.isSubstitute(videoId),
+                streamChoiceIsYouTube = StreamChoice.isYouTube(videoId),
+                heldByYouTubeCache = AudioCache.heldByYouTube(dataSpec.key ?: AudioCache.cacheKeyOf(uri)),
+                navidromeConfiguredAndPreferred = navidromeConfiguredAndPreferred,
+                navidromeOffline = NavidromeProbe.status.value.state == ProbeState.OFFLINE,
+                isDownloaded = Downloads.verifiedSavedUri(videoId) != null,
+                substitutesRefused = StreamChoice.substitutesRefused(videoId),
+                hasNavidromeMatch = true,
+            )
+            if (!preliminary) return false
+            if (forced != null ||
+                pinned is NavidromePlaybackBridge.PinnedRendition.Navidrome ||
+                NavidromePlaybackBridge.isNavidromeStreamActive(videoId)
             ) {
-                return false
+                return true
             }
             val target = SourceResolver.targetIn(uri)
             return NavidromeIndex.match(
                 title = target.title,
                 artist = target.artist,
                 durationSec = target.durationSec,
-                isrc = uri.getQueryParameter("isrc"),
+                isrc = uri.getQueryParameter(TRACK_ISRC_PARAM),
             ) != null
         }
 
         val rawUpstreamFactory = SmbDataSource.RoutingFactory(
-            DefaultDataSource.Factory(this, resolvingFactory(reopenManifests = false)),
+            DefaultDataSource.Factory(this, resolvingFactory(reopenManifests = false, cacheBypassed = false)),
+        )
+        val bypassUpstreamFactory = SmbDataSource.RoutingFactory(
+            DefaultDataSource.Factory(this, resolvingFactory(reopenManifests = false, cacheBypassed = true)),
         )
         val defaultDataSourceFactory = routingDataSourceFactory(
             bypassWhen = ::shouldBypassForNavidrome,
-            bypassFactory = rawUpstreamFactory,
+            bypassFactory = bypassUpstreamFactory,
             defaultFactory = SmartTrackBuffer.DataSourceFactory(
                 rawUpstreamFactory,
                 enabled = { AppSettings.smartTrackBuffering.value },
@@ -3012,11 +3121,14 @@ class PlaybackService : MediaLibraryService() {
         // DsdExtractorsFactory: the stock extractors plus DSF/DFF, which Media3
         // cannot open at all. A DSD file leaves the extractor as float PCM.
         val rawPlaybackFactory = SmbDataSource.RoutingFactory(
-            DefaultDataSource.Factory(this, resolvingFactory(reopenManifests = true)),
+            DefaultDataSource.Factory(this, resolvingFactory(reopenManifests = true, cacheBypassed = false)),
+        )
+        val bypassPlaybackFactory = SmbDataSource.RoutingFactory(
+            DefaultDataSource.Factory(this, resolvingFactory(reopenManifests = true, cacheBypassed = true)),
         )
         val playbackDataSourceFactory = routingDataSourceFactory(
             bypassWhen = ::shouldBypassForNavidrome,
-            bypassFactory = rawPlaybackFactory,
+            bypassFactory = bypassPlaybackFactory,
             defaultFactory = SmartTrackBuffer.DataSourceFactory(
                 rawPlaybackFactory,
                 mediaIdProvider = { smartBufferFor },
@@ -3028,7 +3140,7 @@ class PlaybackService : MediaLibraryService() {
             MusicOnlyPlayback.holdingFactory(
                 routingDataSourceFactory(
                     bypassWhen = ::shouldBypassForNavidrome,
-                    bypassFactory = rawPlaybackFactory,
+                    bypassFactory = bypassPlaybackFactory,
                     defaultFactory = AudioCache.playbackFactory(playbackDataSourceFactory),
                 ),
             ),
@@ -4168,8 +4280,19 @@ class PlaybackService : MediaLibraryService() {
         val activePlayer = player ?: return
         val index = activePlayer.currentMediaItemIndex
         if (index !in 0 until activePlayer.mediaItemCount) return
-        val song = activePlayer.currentMediaItem?.toSong() ?: return
-        if (!song.hasYouTubeOriginal() ||
+        val currentItem = activePlayer.currentMediaItem ?: return
+        val song = currentItem.toSong()
+        val isUpgradedVideo = song.isVideo &&
+            song.videoId.isNotBlank() &&
+            !song.videoId.startsWith("content://") &&
+            !song.videoId.startsWith("file://") &&
+            !NavidromeIndex.isNavidromeKey(song.videoId) &&
+            !isAppleTrackId(song.videoId) &&
+            SourceRegistry.parseTrackKey(song.videoId) == null &&
+            (MusicVideoAudioSync.activeAlignment(song.videoId) != null ||
+                StreamChoice.isSubstitute(song.videoId) ||
+                currentItem.mediaMetadata.extras?.getBoolean(EXTRA_QUALITY_UPGRADED) == true)
+        if ((!song.hasYouTubeOriginal() && !isUpgradedVideo) ||
             song.localUri != null ||
             OriginalVersion.isPinned(song.videoId)
         ) {
@@ -4177,11 +4300,22 @@ class PlaybackService : MediaLibraryService() {
         }
 
         OriginalVersion.pin(song.videoId)
-        val position = activePlayer.currentPosition
+        val rawPosition = activePlayer.currentPosition
+        val targetPosition = if (song.isVideo) {
+            MusicVideoAudioSync.audioToVideoMs(song.videoId, rawPosition)
+        } else {
+            rawPosition
+        }
+        MusicVideoAudioSync.clearActive(song.videoId)
+        pendingNavidromeUpgrades.remove(song.videoId)
+        forcedNavidromePlans.remove(song.videoId)
+        NavidromePlaybackBridge.clearMatch(song.videoId)
+        NavidromePlaybackBridge.clearPin(song.videoId)
+        QualityUpgrade.forget(song.videoId)
         val wasPlaying = activePlayer.isPlaying
         swappingMediaId = song.videoId
         activePlayer.replaceMediaItem(index, song.toDirectYouTubeMediaItem())
-        activePlayer.seekTo(index, position)
+        activePlayer.seekTo(index, targetPosition)
         if (wasPlaying) activePlayer.play()
         refreshCustomLayouts()
     }
@@ -5136,6 +5270,7 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun loadAutoplayForCurrentTrack() {
         val exoPlayer = player ?: return
+        if (pcSpeaker.active) return
         if (isQueueUndoRestoring(exoPlayer)) return
         val party = ListenTogether.state.value
         if (!autoplayEnabled(party) ||
@@ -5668,6 +5803,11 @@ class PlaybackService : MediaLibraryService() {
             previousMediaId != mediaItem?.mediaId &&
             spare?.currentMediaItem?.mediaId != previousMediaId
         ) {
+            MusicVideoAudioSync.clearActive(previousMediaId)
+            if (QualityUpgrade.shelvedFor(previousMediaId) == null) {
+                pendingNavidromeUpgrades.remove(previousMediaId)
+            }
+            forcedNavidromePlans.remove(previousMediaId)
             NavidromePlaybackBridge.clearPin(previousMediaId)
             ApplePlaybackBridge.clearPin(previousMediaId)
             if (isAppleTrackId(previousMediaId)) {
@@ -6399,7 +6539,17 @@ class PlaybackService : MediaLibraryService() {
         // tap of the play button.
         val diedOnModuleStream = uri?.let(QualityUpgrade::cacheTag)
             ?.let { it == "hifi" || it.startsWith("hifi-") } == true
+        val retryPosition = if (diedOnModuleStream && position > 0L) {
+            MusicVideoAudioSync.audioToVideoMs(mediaId, position)
+        } else {
+            position
+        }
         if (diedOnModuleStream) {
+            MusicVideoAudioSync.clearActive(mediaId)
+            pendingNavidromeUpgrades.remove(mediaId)
+            forcedNavidromePlans.remove(mediaId)
+            NavidromePlaybackBridge.clearPin(mediaId)
+            NavidromePlaybackBridge.clearMatch(mediaId)
             QualityUpgrade.refuseUpgrades(mediaId)
         }
         // Whatever failed took its claimed format with it. The stream that
@@ -6469,12 +6619,12 @@ class PlaybackService : MediaLibraryService() {
             withContext(Dispatchers.Main) {
                 val player = this@PlaybackService.player ?: return@withContext
                 if (player.currentMediaItem?.mediaId != mediaId) return@withContext
-                TrackLog.d("BitChord", "retrying $mediaId from ${position}ms")
+                TrackLog.d("BitChord", "retrying $mediaId from ${retryPosition}ms")
                 // Claimed before the seek, so the transition it may fire is
                 // recognised as this retry rather than read as a fresh start and
                 // handed a fresh attempt budget.
                 retryingMediaId = mediaId
-                player.seekTo(player.currentMediaItemIndex, position)
+                player.seekTo(player.currentMediaItemIndex, retryPosition)
                 player.prepare()
             }
         }
@@ -6526,14 +6676,24 @@ class PlaybackService : MediaLibraryService() {
         val videoId = playbackUri.getQueryParameter("v")
         val fallback = item.toYouTubeFallbackMediaItem() ?: return false
         val mediaId = item.mediaId
+        val fallbackPosition = if (position > 0L) {
+            MusicVideoAudioSync.audioToVideoMs(mediaId, position)
+        } else {
+            position
+        }
 
         val wasNavidrome = playbackUri.authority == "navidrome" ||
             ApplePlaybackBridge.isNavidromeResolved(mediaId) ||
             NavidromePlaybackBridge.isConfirmedNavidromeStream(mediaId) ||
-            (videoId != null && NavidromePlaybackBridge.isConfirmedNavidromeStream(videoId))
+            (videoId != null && NavidromePlaybackBridge.isConfirmedNavidromeStream(videoId)) ||
+            forcedNavidromePlans.containsKey(mediaId)
+        MusicVideoAudioSync.clearActive(mediaId)
+        pendingNavidromeUpgrades.remove(mediaId)
+        forcedNavidromePlans.remove(mediaId)
         QualityUpgrade.forget(mediaId)
         QualityUpgrade.refuseUpgrades(mediaId)
         NavidromePlaybackBridge.clearMatch(mediaId)
+        NavidromePlaybackBridge.clearPin(mediaId)
         if (playbackUri.authority == "apple") {
             ApplePlaybackBridge.clearPin(mediaId)
         }
@@ -6542,6 +6702,7 @@ class PlaybackService : MediaLibraryService() {
             StreamChoice.refuseSubstitutes(videoId)
             StreamChoice.forget(videoId)
             NavidromePlaybackBridge.clearMatch(videoId)
+            NavidromePlaybackBridge.clearPin(videoId)
         }
         if (wasNavidrome) {
             publishNavidromeTelemetry(
@@ -6573,7 +6734,7 @@ class PlaybackService : MediaLibraryService() {
                 if (live.currentMediaItem?.mediaId != mediaId) return@withContext
                 swappingMediaId = mediaId
                 live.replaceMediaItem(live.currentMediaItemIndex, fallback)
-                live.seekTo(live.currentMediaItemIndex, position)
+                live.seekTo(live.currentMediaItemIndex, fallbackPosition)
                 live.prepare()
             }
         }
@@ -6971,7 +7132,16 @@ class PlaybackService : MediaLibraryService() {
                 return@launch
             }
             val better = withContext(Dispatchers.IO) {
-                QualityUpgrade.lookAgain(mediaId, playingSeconds)
+                QualityUpgrade.lookAgain(
+                    mediaId = mediaId,
+                    playingDurationSec = playingSeconds,
+                    navidromeLookup = { target, isrc, playing ->
+                        resolveNavidromeUpgradeCandidate(mediaId, target, isrc, playing)
+                    },
+                    verifyVideoStream = { target, videoDurationSec, candidate ->
+                        verifyMusicVideoUpgrade(mediaId, target, videoDurationSec, candidate)
+                    },
+                )
             } ?: return@launch
             try {
                 swapIn(mediaId, better)
@@ -7087,7 +7257,7 @@ class PlaybackService : MediaLibraryService() {
         if (downloaded) return false
         val target = SourceResolver.targetIn(uri)
         val expectedSec = target.durationSec
-        if (TrackMatcher.isSevereMismatch(expectedSec, durationSec)) {
+        if (!target.isVideo && TrackMatcher.isSevereMismatch(expectedSec, durationSec)) {
             TrackLog.w(
                 "BitChord",
                 "cached rendition duration mismatch: playing ${durationSec}s vs catalogue ${expectedSec}s for $videoId; discarding cache rendition",
@@ -7101,7 +7271,189 @@ class PlaybackService : MediaLibraryService() {
             target = target,
             playingMime = mime,
             playing = withContext(Dispatchers.IO) { cachedFloor(uri, format, durationSec) },
+            isrc = uri.getQueryParameter(TRACK_ISRC_PARAM),
         )
+    }
+
+    /**
+     * Resolves a candidate Navidrome stream for a background quality upgrade
+     * (either recovering a cached/prefetched YouTube Opus audio track or
+     * upgrading a visible music video's audio after sync verification).
+     */
+    private suspend fun resolveNavidromeUpgradeCandidate(
+        mediaId: String,
+        target: TrackMatcher.Target,
+        isrc: String?,
+        playing: StreamFormat?,
+    ): SourceStream? {
+        if (!QualityUpgrade.canUpgradeWithNavidrome()) return null
+        if (OriginalVersion.isPinned(mediaId) ||
+            StreamChoice.substitutesRefused(mediaId) ||
+            Downloads.verifiedSavedUri(mediaId) != null
+        ) {
+            return null
+        }
+        val match = NavidromeIndex.match(
+            title = target.title,
+            artist = target.artist,
+            durationSec = target.durationSec,
+            isrc = isrc,
+            allowVideoDrift = target.isVideo,
+        ) ?: return null
+        val probe = NavidromeProbe.checkNow()
+        if (probe.state != ProbeState.ONLINE) return null
+        val plan = NavidromeClient.buildStreamPlan(match.track, isMeteredMobileConnection())
+        if (plan.url.isBlank()) return null
+        val format = navidromeStreamFormat(plan)
+        if (!SourceResolver.worthSwapping(format, playing)) return null
+        pendingNavidromeUpgrades[mediaId] = plan to match
+        return SourceStream(
+            url = plan.url,
+            format = format,
+            durationSec = match.track.durationSec,
+            sourceConfigId = QualityUpgrade.NAVIDROME_SOURCE_ID,
+        )
+    }
+
+    /**
+     * Acoustically verifies that [candidate] is the same recording as the
+     * playing YouTube music video [mediaId] and measures the exact clock
+     * alignment needed to keep picture sync intact during playback and seeks.
+     *
+     * Returns null (leaving YouTube's video audio untouched) whenever sync
+     * evidence is missing, weak, drifted, or indicates a live/remix/edited cut.
+     */
+    private suspend fun verifyMusicVideoUpgrade(
+        mediaId: String,
+        target: TrackMatcher.Target,
+        videoDurationSec: Int?,
+        candidate: SourceStream,
+    ): MusicVideoAudioSync.Alignment? {
+        val videoDurationMs = (videoDurationSec?.takeIf { it > 0 } ?: target.durationSec)
+            ?.takeIf { it > 0 }
+            ?.times(1_000L)
+            ?: return null
+        val candidateDurationMs = candidate.durationSec?.takeIf { it > 0 }?.times(1_000L)
+            ?: return null
+        val isNavidrome = candidate.sourceConfigId == QualityUpgrade.NAVIDROME_SOURCE_ID
+        val candidateKey = if (isNavidrome) {
+            "nav:${pendingNavidromeUpgrades[mediaId]?.second?.track?.id ?: candidate.url.substringBefore('?')}"
+        } else {
+            "${candidate.sourceConfigId ?: "addon"}:${candidate.durationSec}:${candidate.url.substringBefore('?')}"
+        }
+        MusicVideoAudioSync.cachedVerification(mediaId, candidateKey)?.let { cached ->
+            return when (cached) {
+                is MusicVideoAudioSync.SyncDecision.Accepted -> cached.alignment
+                is MusicVideoAudioSync.SyncDecision.Rejected -> {
+                    TrackLog.d(
+                        "BitChord",
+                        "video sync cached reject for '${target.title}': ${cached.reason}",
+                        about = mediaId,
+                    )
+                    null
+                }
+            }
+        }
+
+        val cachedYt = AudioCache.openYouTubeAudioForSync(mediaId)
+        var ytRemoteHandle: RemoteAudioDataSource.SyncAudioHandle? = null
+        var ytCachedDs: MediaDataSource? = cachedYt?.dataSource
+        val ytSource: MediaDataSource = if (cachedYt != null && cachedYt.isComplete) {
+            cachedYt.dataSource
+        } else {
+            val ytUrl = StreamChoice.of(mediaId)
+                ?.takeIf { !StreamChoice.isSubstitute(mediaId) }
+                ?.url
+                ?: runCatching { withTimeout(RESOLVE_TIMEOUT_MS) { StreamResolver.resolve(mediaId) } }
+                    .getOrNull()
+            if (ytUrl != null) {
+                ytRemoteHandle = RemoteAudioDataSource.openForSync(
+                    url = ytUrl,
+                    headers = StreamResolver.mediaHeadersFor(ytUrl),
+                    useTransportClient = false,
+                )
+            }
+            if (ytRemoteHandle != null) {
+                ytCachedDs?.let { runCatching { it.close() } }
+                ytCachedDs = null
+                ytRemoteHandle.openingSource
+            } else if (ytCachedDs != null) {
+                ytCachedDs
+            } else {
+                val ready = AudioCache.awaitAnalysisHead(
+                    Uri.parse(AutomixAnalysisSource.opusUri(mediaId)),
+                    VIDEO_SYNC_HEAD_TIMEOUT_MS,
+                )
+                val opened = if (ready) AudioCache.openYouTubeAudioForSync(mediaId) else null
+                ytCachedDs = opened?.dataSource
+                ytCachedDs ?: run {
+                    TrackLog.d("BitChord", "video sync skipped for '${target.title}': YouTube audio unavailable", about = mediaId)
+                    return null
+                }
+            }
+        }
+
+        var candidateHandle: RemoteAudioDataSource.SyncAudioHandle? = null
+        try {
+            candidateHandle = RemoteAudioDataSource.openForSync(
+                url = candidate.url,
+                headers = candidate.headers,
+                useTransportClient = isNavidrome,
+                openingSec = 55.0,
+            )
+            if (candidateHandle == null) {
+                TrackLog.d("BitChord", "video sync skipped for '${target.title}': candidate unreadable", about = mediaId)
+                return null
+            }
+            val cachedOfficialAudio = YtMusicRepository.cachedAudioVersion(mediaId)
+            val officialTimeMap = cachedOfficialAudio?.let { YtMusicRepository.versionTimeMap(mediaId, it.videoId) }
+            val officialAudioDurationMs = cachedOfficialAudio
+                ?.let { TrackMatcher.targetOf(it).durationSec }
+                ?.takeIf { it > 0 }
+                ?.times(1_000L)
+
+            val decision = withTimeoutOrNull(VIDEO_SYNC_VERIFY_TIMEOUT_MS) {
+                VersionAudioAligner.measureVideoAudioSync(
+                    ytSource = ytSource,
+                    candidateHandle = candidateHandle,
+                    videoDurationMs = videoDurationMs,
+                    candidateDurationMs = candidateDurationMs,
+                    title = target.title,
+                    officialTimeMap = officialTimeMap,
+                    officialAudioDurationMs = officialAudioDurationMs,
+                )
+            }
+            if (decision == null) {
+                TrackLog.w("BitChord", "video sync timed out for '${target.title}'; keeping YouTube audio", about = mediaId)
+                return null
+            }
+            MusicVideoAudioSync.rememberVerification(mediaId, candidateKey, decision)
+            return when (decision) {
+                is MusicVideoAudioSync.SyncDecision.Accepted -> {
+                    TrackLog.d(
+                        "BitChord",
+                        "video sync verified for '${target.title}': alignment=${decision.alignment}, " +
+                            "openConf=${"%.2f".format(Locale.ROOT, decision.openingConfidence)}, " +
+                            "verifyConf=${decision.verifyConfidence?.let { "%.2f".format(Locale.ROOT, it) } ?: "n/a"}, " +
+                            "drift=${decision.driftMs ?: 0}ms",
+                        about = mediaId,
+                    )
+                    decision.alignment
+                }
+                is MusicVideoAudioSync.SyncDecision.Rejected -> {
+                    TrackLog.w(
+                        "BitChord",
+                        "video sync rejected for '${target.title}': ${decision.reason}; keeping YouTube audio",
+                        about = mediaId,
+                    )
+                    null
+                }
+            }
+        } finally {
+            runCatching { candidateHandle?.close() }
+            runCatching { ytRemoteHandle?.close() }
+            runCatching { ytCachedDs?.close() }
+        }
     }
 
     /**
@@ -7137,9 +7489,24 @@ class PlaybackService : MediaLibraryService() {
         format.bitrate.takeIf { it != Format.NO_VALUE && it > 0 }?.let {
             return StreamFormat(kbps = it / 1000)
         }
-        val seconds = durationSec?.takeIf { it > 0 } ?: return null
-        val bytes = AudioCache.contentLengthOf(uri).takeIf { it > 0 } ?: return null
-        return StreamFormat(kbps = (bytes * 8 / seconds / 1000).toInt())
+        val seconds = durationSec?.takeIf { it > 0 }
+        val bytes = AudioCache.contentLengthOf(uri).takeIf { it > 0 }
+        if (seconds != null && bytes != null) {
+            return StreamFormat(kbps = (bytes * 8 / seconds / 1000).toInt())
+        }
+        // Mixes read-ahead can cache a bounded WebM Opus prefix with no
+        // recorded Content-Length and Format.bitrate == NO_VALUE. Falling back
+        // to YouTube's Opus floor lets 256k/320k upgrades clear worthSwapping.
+        if (uri.authority == "watch" &&
+            format.sampleMimeType == MimeTypes.AUDIO_OPUS &&
+            QualityUpgrade.cacheTag(uri) == null
+        ) {
+            val origin = AudioCache.originOf(uri)
+            if (origin == null || origin == AudioCache.Origin.YOUTUBE) {
+                return youtubeOpusFloor(NerdStats.pickedBitrateKbps(uri.getQueryParameter("v")))
+            }
+        }
+        return null
     }
 
     /** Where the playing track stands, read off the player in one hop. */
@@ -7179,9 +7546,30 @@ class PlaybackService : MediaLibraryService() {
             return
         }
         val at = withContext(Dispatchers.Main) { swapPointFor(mediaId) } ?: return
+        val isVideo = at.item.toSong().isVideo
+        val alignment = if (isVideo) QualityUpgrade.verifiedAlignmentFor(mediaId) else null
+        if (isVideo && alignment == null) {
+            TrackLog.w("BitChord", "video upgrade blocked: no verified alignment for $mediaId", about = mediaId)
+            QualityUpgrade.forget(mediaId)
+            pendingNavidromeUpgrades.remove(mediaId)
+            return
+        }
+        val isNavidromeUpgrade = stream.sourceConfigId == QualityUpgrade.NAVIDROME_SOURCE_ID
+        val expectedCandidateDurationMs = stream.durationSec?.takeIf { it > 0 }?.times(1_000L) ?: 0L
         if (at.duration > 0 && at.duration - at.position < UPGRADE_MIN_REMAINING_MS) {
             TrackLog.d("BitChord", "upgrade abandoned: only ${at.duration - at.position}ms of the track left")
             return
+        }
+        if (isVideo && expectedCandidateDurationMs > 0L) {
+            val mappedPos = MusicVideoAudioSync.audioStartPositionForSwap(alignment, at.position)
+            if (expectedCandidateDurationMs - mappedPos < UPGRADE_MIN_REMAINING_MS) {
+                TrackLog.d(
+                    "BitChord",
+                    "video upgrade abandoned: playhead already near/past end of matched audio",
+                    about = mediaId,
+                )
+                return
+            }
         }
 
         val upgradedUri = QualityUpgrade.upgradedUri(at.uri)
@@ -7196,7 +7584,16 @@ class PlaybackService : MediaLibraryService() {
         // reaches its bytes through the same resolving data source the real one
         // does, and that is where a marked URI is turned back into a stream.
         QualityUpgrade.force(mediaId, stream)
-        val warmedThrough = auditionUpgrade(mediaId, at, upgradedUri, stream, alreadyFilled)
+        val warmedThrough = auditionUpgrade(
+            mediaId = mediaId,
+            at = at,
+            upgradedUri = upgradedUri,
+            stream = stream,
+            renditionAlreadyFilled = alreadyFilled,
+            isVideo = isVideo,
+            alignment = alignment,
+            isNavidromeUpgrade = isNavidromeUpgrade,
+        )
             // The audition takes seconds, long enough for the ceiling to drop
             // under it; treated as a failed one, so nothing is cut.
             ?.takeIf { SourceRegistry.permitsForPlayback(stream.sourceConfigId) }
@@ -7209,8 +7606,31 @@ class PlaybackService : MediaLibraryService() {
             // [QualityUpgrade.forcedStream] serving a URL that has just failed
             // to prove itself.
             QualityUpgrade.forget(mediaId)
-            withContext(Dispatchers.IO) { AudioCache.discardRendition(Uri.parse(upgradedUri)) }
+            pendingNavidromeUpgrades.remove(mediaId)
+            if (!isNavidromeUpgrade) {
+                withContext(Dispatchers.IO) { AudioCache.discardRendition(Uri.parse(upgradedUri)) }
+            }
             return
+        }
+
+        // If a verified music video has a leading intro skit that precedes the
+        // matched studio audio, let YouTube finish playing the skit and cut
+        // over right as the song begins so the dialogue/picture never jumps.
+        if (isVideo && alignment != null) {
+            while (true) {
+                val liveVideoPos = withContext(Dispatchers.Main) {
+                    val p = this@PlaybackService.player
+                    val current = p?.currentMediaItem
+                    if (p == null || current?.mediaId != mediaId || OriginalVersion.isPinned(mediaId)) {
+                        null
+                    } else {
+                        p.currentPosition
+                    }
+                }
+                if (liveVideoPos == null) break
+                if (!MusicVideoAudioSync.shouldWaitForVideoIntro(alignment, liveVideoPos)) break
+                delay(UPGRADE_PROVE_STEP_MS)
+            }
         }
 
         // There used to be an unconditional five-second hold here, keyed off the
@@ -7303,9 +7723,23 @@ class PlaybackService : MediaLibraryService() {
                 return@withContext
             }
             val player = player ?: return@withContext
-            if (now.duration > 0 && now.duration - now.position < UPGRADE_MIN_REMAINING_MS) {
-                TrackLog.d("BitChord", "upgrade abandoned: only ${now.duration - now.position}ms of the track left")
+            val targetPosition = if (isVideo) {
+                MusicVideoAudioSync.audioStartPositionForSwap(alignment, now.position)
+            } else {
+                now.position
+            }
+            val expectedDuration = if (isVideo) expectedCandidateDurationMs else now.duration
+            if (isVideo && alignment != null && MusicVideoAudioSync.shouldWaitForVideoIntro(alignment, now.position)) {
+                QualityUpgrade.shelve(mediaId, stream)
+                TrackLog.d("BitChord", "video upgrade for $mediaId shelved: playhead moved back into intro")
+                return@withContext
+            }
+            if ((now.duration > 0 && now.duration - now.position < UPGRADE_MIN_REMAINING_MS) ||
+                (expectedDuration > 0 && expectedDuration - targetPosition < UPGRADE_MIN_REMAINING_MS)
+            ) {
+                TrackLog.d("BitChord", "upgrade abandoned: insufficient track remaining")
                 QualityUpgrade.forget(mediaId)
+                pendingNavidromeUpgrades.remove(mediaId)
                 return@withContext
             }
             // The parked stream can be taken away underneath a swap in flight:
@@ -7317,15 +7751,16 @@ class PlaybackService : MediaLibraryService() {
             // one key, which is the corruption the audition exists to avoid.
             if (QualityUpgrade.forcedStream(Uri.parse(upgradedUri)) == null) {
                 TrackLog.d("BitChord", "upgrade abandoned: its stream was dropped while it was being proved")
+                pendingNavidromeUpgrades.remove(mediaId)
                 return@withContext
             }
             // Not fatal, just slower than intended, and worth being able to see
             // in a log: the audition buffers ahead of a moving target and can
             // only lose that race on a connection that is barely keeping up.
-            if (now.position > warmedThrough) {
+            if (targetPosition > warmedThrough) {
                 TrackLog.d(
                     "BitChord",
-                    "upgrade landing at ${now.position}ms, past the ${warmedThrough}ms warmed for it",
+                    "upgrade landing at ${targetPosition}ms, past the ${warmedThrough}ms warmed for it",
                 )
             }
 
@@ -7333,6 +7768,40 @@ class PlaybackService : MediaLibraryService() {
             // NerdStats cleanup for why the pre-upgrade claim has to be
             // captured here rather than looked up again on revert.
             val previousFormat = NerdStats.declaredFormat(mediaId)
+            val navPair = if (isNavidromeUpgrade) {
+                pendingNavidromeUpgrades.remove(mediaId) ?: forcedNavidromePlans[mediaId]
+            } else {
+                null
+            }
+            if (isNavidromeUpgrade && navPair != null) {
+                val (plan, match) = navPair
+                forcedNavidromePlans[mediaId] = navPair
+                NavidromePlaybackBridge.recordMatch(mediaId, match.track.id)
+                NavidromePlaybackBridge.pinNavidrome(mediaId, plan)
+                publishNavidromeTelemetry(
+                    mediaId,
+                    NavidromeRouteTelemetry(
+                        mediaId = mediaId,
+                        decision = when {
+                            isVideo && match.kind == NavidromeMatchKind.ISRC ->
+                                "Navidrome (Video audio synced via ISRC)"
+                            isVideo ->
+                                "Navidrome (Video audio synced)"
+                            match.kind == NavidromeMatchKind.ISRC ->
+                                "Navidrome (Upgraded via ISRC)"
+                            else ->
+                                "Navidrome (Upgraded via fuzzy match)"
+                        },
+                        probeSummary = NavidromeProbe.formatSummary(),
+                        streamSummary = plan.detailLabel,
+                        matchKind = match.kind,
+                        fallbackUsed = false,
+                    ),
+                )
+            }
+            if (isVideo && alignment != null) {
+                MusicVideoAudioSync.activate(mediaId, alignment)
+            }
             swappingMediaId = mediaId
             swapCutAt = SystemClock.elapsedRealtime()
             val upgradedMetadata = now.item.mediaMetadata.buildUpon()
@@ -7348,15 +7817,27 @@ class PlaybackService : MediaLibraryService() {
                     .withResolvedStreamType(stream.url)
                     .build(),
             )
-            val upgradedSourceName = stream.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
-                ?: "Upgrade"
+            val upgradedSourceName = if (isNavidromeUpgrade) {
+                navPair?.first?.let(::navidromeSourceLabel) ?: "Navidrome"
+            } else {
+                stream.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
+                    ?: "Upgrade"
+            }
             NerdStats.onSourceStream(mediaId, stream.format, upgradedSourceName)
             NerdStats.recordSource(mediaId, upgradedSourceName)
-            player.seekTo(player.currentMediaItemIndex, now.position)
+            player.seekTo(player.currentMediaItemIndex, targetPosition)
             player.prepare()
             QualityUpgrade.unshelve(mediaId)
-            TrackLog.d("BitChord", "upgraded to ${stream.format.summary} at ${now.position}ms ($upgradedSourceName)")
-            watchUpgrade(mediaId, now.uri, now.position, now.duration, previousFormat)
+            TrackLog.d("BitChord", "upgraded to ${stream.format.summary} at ${targetPosition}ms ($upgradedSourceName)")
+            watchUpgrade(
+                mediaId = mediaId,
+                previousUri = now.uri,
+                position = now.position,
+                previousDuration = expectedDuration,
+                previousFormat = previousFormat,
+                isVideoAligned = isVideo && alignment != null,
+                isNavidromeUpgrade = isNavidromeUpgrade,
+            )
             if (QualityUpgrade.continueAfterLossySwap(mediaId)) {
                 // The immediate JioSaavn improvement stays audible while a
                 // slower lossless source is checked against its higher-quality
@@ -7392,7 +7873,10 @@ class PlaybackService : MediaLibraryService() {
             // fetch Automix makes that neither of those two gates, and a
             // megabyte pulled for an analysis that will not run is a megabyte
             // taken off the connection the party is syncing over.
-            if (!ListenTogether.state.value.inParty && !StreamContainer.isManifest(stream.url)) {
+            if (!ListenTogether.state.value.inParty &&
+                !isNavidromeUpgrade &&
+                !StreamContainer.isManifest(stream.url)
+            ) {
                 launch(Dispatchers.IO) {
                     AudioCache.warmRange(Uri.parse(upgradedUri), 0, ANALYSIS_HEAD_BYTES)
                 }
@@ -7472,40 +7956,55 @@ class PlaybackService : MediaLibraryService() {
         upgradedUri: String,
         stream: SourceStream,
         renditionAlreadyFilled: Boolean,
+        isVideo: Boolean = false,
+        alignment: MusicVideoAudioSync.Alignment? = null,
+        isNavidromeUpgrade: Boolean = false,
     ): Long? {
         val startedAt = SystemClock.elapsedRealtime()
         // Bytes actually read, since bufferedPosition can run far ahead of them on DASH.
         val meter = CountingBandwidthMeter(DefaultBandwidthMeter.getSingletonInstance(this))
         val manifestMime = StreamContainer.manifestMimeOf(stream.url)
+        val auditionStartPos = if (isVideo) {
+            MusicVideoAudioSync.audioStartPositionForSwap(alignment, at.position)
+        } else {
+            at.position
+        }
+        val expectedDurationMs = if (isVideo) {
+            stream.durationSec?.takeIf { it > 0 }?.times(1_000L) ?: 0L
+        } else {
+            at.duration
+        }
         var audition: ExoPlayer? = null
         var rejected = false
         var waitingFor = "first_poll"
         QualityUpgrade.beginAudition(mediaId)
         val warmedThrough = try {
-            withContext(Dispatchers.IO) {
-                // A clean entry first, because `#hifi` names a *slot* and not a
-                // file. Every audition is a fresh candidate — a different catalogue,
-                // a different master, a different length — and anything left under
-                // that key by an earlier attempt at the same track belongs to a
-                // different one of those. Media3 will happily read the two as one
-                // stream, which is how a whole contiguous 32MB entry ended up
-                // decoding to this:
-                //
-                // ```
-                //   Target buffer size reached with less than 500ms of buffered media
-                //   IllegalStateException: Playback stuck buffering and not loading
-                // ```
-                //
-                // — a spliced file that cost the swap, the recovery, and seven
-                // seconds of silence. The cost of being wrong the other way is one
-                // re-download of a track being upgraded twice in a session, which
-                // is why a re-offered upgrade is exempt: there the bytes under the
-                // key are known to have come from the URL about to be used again.
-                if (!renditionAlreadyFilled) AudioCache.discardRendition(Uri.parse(upgradedUri))
-                // Only progressive extractors need a cached byte-zero header.
-                // Let the manifest source fetch its own index and segments.
-                if (manifestMime == null) {
-                    AudioCache.warmRange(Uri.parse(upgradedUri), 0, UPGRADE_HEADER_BYTES)
+            if (!isNavidromeUpgrade) {
+                withContext(Dispatchers.IO) {
+                    // A clean entry first, because `#hifi` names a *slot* and not a
+                    // file. Every audition is a fresh candidate — a different catalogue,
+                    // a different master, a different length — and anything left under
+                    // that key by an earlier attempt at the same track belongs to a
+                    // different one of those. Media3 will happily read the two as one
+                    // stream, which is how a whole contiguous 32MB entry ended up
+                    // decoding to this:
+                    //
+                    // ```
+                    //   Target buffer size reached with less than 500ms of buffered media
+                    //   IllegalStateException: Playback stuck buffering and not loading
+                    // ```
+                    //
+                    // — a spliced file that cost the swap, the recovery, and seven
+                    // seconds of silence. The cost of being wrong the other way is one
+                    // re-download of a track being upgraded twice in a session, which
+                    // is why a re-offered upgrade is exempt: there the bytes under the
+                    // key are known to have come from the URL about to be used again.
+                    if (!renditionAlreadyFilled) AudioCache.discardRendition(Uri.parse(upgradedUri))
+                    // Only progressive extractors need a cached byte-zero header.
+                    // Let the manifest source fetch its own index and segments.
+                    if (manifestMime == null) {
+                        AudioCache.warmRange(Uri.parse(upgradedUri), 0, UPGRADE_HEADER_BYTES)
+                    }
                 }
             }
             val candidate = withContext(Dispatchers.Main) {
@@ -7516,14 +8015,21 @@ class PlaybackService : MediaLibraryService() {
                             .setMimeType(manifestMime)
                             .build(),
                     )
-                    seekTo(at.position)
+                    seekTo(auditionStartPos)
                     prepare()
                 }
             }
             val result = withTimeoutOrNull(UPGRADE_AUDITION_MS) {
                 while (true) {
                     val verdict = withContext(Dispatchers.Main) {
-                        auditionVerdict(candidate, at.duration, stream, meter.bytes.get())
+                        auditionVerdict(
+                            audition = candidate,
+                            previousDuration = expectedDurationMs,
+                            stream = stream,
+                            bytesLoaded = meter.bytes.get(),
+                            isVideo = isVideo,
+                            alignment = alignment,
+                        )
                     }
                     when (verdict) {
                         is Audition.Ready -> return@withTimeoutOrNull verdict.bufferedTo
@@ -7541,12 +8047,15 @@ class PlaybackService : MediaLibraryService() {
                 @Suppress("UNREACHABLE_CODE") null
             }
             if (result == null && !rejected) withContext(Dispatchers.Main) {
+                val liveTarget = (player?.currentPosition ?: 0L).let {
+                    if (isVideo) MusicVideoAudioSync.audioStartPositionForSwap(alignment, it) else it
+                }
                 TrackLog.w(
                     "BitChord",
                     "upgrade timeout for $mediaId: source=${manifestMime ?: "progressive"} " +
                         "waitingFor=$waitingFor state=${candidate.playbackState} loading=${candidate.isLoading} " +
                         "durationMs=${candidate.duration} bufferedToMs=${candidate.bufferedPosition} " +
-                        "wantedThroughMs=${(player?.currentPosition ?: 0L) + UPGRADE_PREBUFFER_MS} " +
+                        "wantedThroughMs=${liveTarget + UPGRADE_PREBUFFER_MS} " +
                         "sampleMime=${candidate.audioFormat?.sampleMimeType} " +
                         "bytes=${meter.bytes.get()} minBytes=$MIN_PROVEN_LOAD_BYTES " +
                         "error=${candidate.playerError?.errorCodeName ?: "none"}",
@@ -7579,8 +8088,10 @@ class PlaybackService : MediaLibraryService() {
         // stream bytes it has already paid to cache, or block behind the lock —
         // the stall [AudioCache]'s key factory documents. Free to wait for: the
         // old stream is still playing.
-        delay(AUDITION_RELEASE_MS)
-        TrackLog.d("BitChord", AudioCache.cachedSummary(Uri.parse(upgradedUri)))
+        if (!isNavidromeUpgrade) {
+            delay(AUDITION_RELEASE_MS)
+            TrackLog.d("BitChord", AudioCache.cachedSummary(Uri.parse(upgradedUri)))
+        }
         return warmedThrough
     }
 
@@ -7625,6 +8136,8 @@ class PlaybackService : MediaLibraryService() {
         previousDuration: Long,
         stream: SourceStream,
         bytesLoaded: Long,
+        isVideo: Boolean = false,
+        alignment: MusicVideoAudioSync.Alignment? = null,
     ): Audition {
         audition.playerError?.let {
             return Audition.Rejected("${it.errorCodeName} opening ${stream.format.summary}")
@@ -7652,6 +8165,15 @@ class PlaybackService : MediaLibraryService() {
         if (mime != null && stream.format.isLossless == true && !NerdStats.isLosslessMime(mime)) {
             return Audition.Rejected("promised ${stream.format.summary}, decoder was handed $mime")
         }
+        val livePos = player?.currentPosition ?: 0L
+        val targetAudioPos = if (isVideo) {
+            MusicVideoAudioSync.audioStartPositionForSwap(alignment, livePos)
+        } else {
+            livePos
+        }
+        if (isVideo && length - targetAudioPos < UPGRADE_MIN_REMAINING_MS) {
+            return Audition.Rejected("video playhead near or past upgraded audio end")
+        }
         val buffered = audition.bufferedPosition
         // Aimed at where the listener will be, not where they were when this
         // started: the audition buffers ahead of a track that is still playing,
@@ -7659,7 +8181,7 @@ class PlaybackService : MediaLibraryService() {
         // upgrading over, buffering outruns playback and this converges in a
         // couple of seconds; on one where it doesn't, the swap would have
         // stalled anyway and the timeout is the right answer.
-        val wantedThrough = (player?.currentPosition ?: 0L) + UPGRADE_PREBUFFER_MS
+        val wantedThrough = targetAudioPos + UPGRADE_PREBUFFER_MS
         // The only reason to settle for less: there is no more track to buffer.
         //
         // `isLoading` was tried here as a second escape — "the loader has
@@ -7683,7 +8205,7 @@ class PlaybackService : MediaLibraryService() {
             // shrinks with what is left to play, at a bitrate no real stream
             // falls below, so a few kilobytes claiming a whole song still wait.
             val minBytes = if (audition.bufferedPercentage >= 100) {
-                val remainingMs = (length - (player?.currentPosition ?: 0L)).coerceAtLeast(0L)
+                val remainingMs = (length - targetAudioPos).coerceAtLeast(0L)
                 (remainingMs * MIN_SHORT_TRACK_BYTES_PER_SECOND / 1000)
                     .coerceIn(MIN_SHORT_TRACK_BYTES, MIN_PROVEN_LOAD_BYTES)
             } else {
@@ -7755,6 +8277,8 @@ class PlaybackService : MediaLibraryService() {
         position: Long,
         previousDuration: Long,
         previousFormat: StreamFormat?,
+        isVideoAligned: Boolean = false,
+        isNavidromeUpgrade: Boolean = false,
     ) {
         if (previousDuration <= 0) return
         scope.launch(TrackLog.about(mediaId)) {
@@ -7789,6 +8313,18 @@ class PlaybackService : MediaLibraryService() {
                     "${previousDuration}ms (state=${player.playbackState}, " +
                     "buffered=${player.bufferedPosition}ms)",
             )
+            val revertPosition = if (isVideoAligned && player.currentPosition > 0L) {
+                MusicVideoAudioSync.audioToVideoMs(mediaId, player.currentPosition)
+            } else {
+                position
+            }
+            MusicVideoAudioSync.clearActive(mediaId)
+            pendingNavidromeUpgrades.remove(mediaId)
+            forcedNavidromePlans.remove(mediaId)
+            if (isNavidromeUpgrade) {
+                NavidromePlaybackBridge.clearMatch(mediaId)
+                NavidromePlaybackBridge.clearPin(mediaId)
+            }
             QualityUpgrade.forget(mediaId)
             // The FLAC/whatever claim recorded when the swap went out is no
             // longer what's playing — restore what was declared before it
@@ -7813,17 +8349,19 @@ class PlaybackService : MediaLibraryService() {
                     .setMimeType(null)
                     .build(),
             )
-            player.seekTo(player.currentMediaItemIndex, position)
+            player.seekTo(player.currentMediaItemIndex, revertPosition)
             player.prepare()
             // Whatever the replacement wrote is a prefix of a file nothing will
             // ever finish, under a key the *next* upgrade of this track would
             // key to as well — see [AudioCache.discardRendition]. Off the main
             // thread and behind the same pause a recovery takes, because the
             // source just released still holds the entry for a moment.
-            abandoned?.let {
-                launch(Dispatchers.IO) {
-                    delay(RECOVERY_DELAY_MS)
-                    AudioCache.discardRendition(it)
+            if (!isNavidromeUpgrade) {
+                abandoned?.let {
+                    launch(Dispatchers.IO) {
+                        delay(RECOVERY_DELAY_MS)
+                        AudioCache.discardRendition(it)
+                    }
                 }
             }
         }
@@ -7879,6 +8417,7 @@ class PlaybackService : MediaLibraryService() {
     private suspend fun resolveWithModulePriority(
         videoId: String,
         target: TrackMatcher.Target,
+        isrc: String? = null,
     ): Resolved {
         // A substitute already broke this track once — see
         // [StreamChoice.refuseSubstitutes]. Racing the modules again would find
@@ -7891,7 +8430,7 @@ class PlaybackService : MediaLibraryService() {
         if (StreamChoice.substitutesRefused(videoId)) {
             return Resolved.YouTube(StreamResolver.resolve(videoId))
         }
-        if (DirectSourceGate.isActive()) return resolveDirect(videoId, target)
+        if (DirectSourceGate.isActive()) return resolveDirect(videoId, target, isrc)
         NerdStats.onLosslessRaceStart(videoId)
         // Both legs are parented to the service's scope rather than to the
         // caller, so neither inherits whose track this is — see
@@ -7956,7 +8495,8 @@ class PlaybackService : MediaLibraryService() {
                     mediaId = videoId,
                     target = target,
                     inFlight = CompletableDeferred(quick),
-                    playing = NerdStats.pickedBitrateKbps(videoId)?.let { StreamFormat(kbps = it) },
+                    playing = youtubeOpusFloor(NerdStats.pickedBitrateKbps(videoId)),
+                    isrc = isrc,
                 )
                 if (!handed) NerdStats.onLosslessRaceEnd(videoId)
                 return Resolved.YouTube(url)
@@ -7996,6 +8536,7 @@ class PlaybackService : MediaLibraryService() {
                 target = target,
                 playing = quick.format,
                 servedBy = quick.sourceConfigId,
+                isrc = isrc,
             )
             if (!settled) NerdStats.onLosslessRaceEnd(videoId)
             return Resolved.Module(quick)
@@ -8012,7 +8553,8 @@ class PlaybackService : MediaLibraryService() {
             mediaId = videoId,
             target = target,
             inFlight = lookup.takeIf { lookup.isActive },
-            playing = NerdStats.pickedBitrateKbps(videoId)?.let { StreamFormat(kbps = it) },
+            playing = youtubeOpusFloor(NerdStats.pickedBitrateKbps(videoId)),
+            isrc = isrc,
         )
         if (!pending) NerdStats.onLosslessRaceEnd(videoId)
         return Resolved.YouTube(url)
@@ -8030,7 +8572,11 @@ class PlaybackService : MediaLibraryService() {
      * The playback data source requests a typed reopen for a manifest before
      * making the first media request.
      */
-    private suspend fun resolveDirect(videoId: String, target: TrackMatcher.Target): Resolved {
+    private suspend fun resolveDirect(
+        videoId: String,
+        target: TrackMatcher.Target,
+        isrc: String? = null,
+    ): Resolved {
         val direct = runCatching { DirectSourceGate.lookup(videoId, target) }
             .onFailure { if (it is CancellationException) throw it }
             .getOrNull()
@@ -8054,7 +8600,7 @@ class PlaybackService : MediaLibraryService() {
             // is left, and there is nothing playing for it to swap into.
             return Resolved.Module(running?.await() ?: throw e)
         }
-        DirectSourceGate.startedOnYouTube(videoId, target)
+        DirectSourceGate.startedOnYouTube(videoId, target, isrc)
         return Resolved.YouTube(url)
     }
 
@@ -8267,6 +8813,8 @@ class PlaybackService : MediaLibraryService() {
             return if (NavidromePlaybackBridge.isConfirmedNavidromeStream(id)) "Navidrome" else "YouTube"
         }
         if (uri?.authority == "apple") {
+            (ApplePlaybackBridge.pinnedRendition(id) as? ApplePlaybackBridge.PinnedRendition.Addon)
+                ?.let { return it.name }
             return if (ApplePlaybackBridge.isNavidromeResolved(id) ||
                 NavidromePlaybackBridge.isConfirmedNavidromeStream(id)
             ) {
@@ -8977,7 +9525,12 @@ class PlaybackService : MediaLibraryService() {
             smoothSwapCurrentTrackVersion(replacement)
             return
         }
-        val position = if (isCurrent) exoPlayer.currentPosition else 0L
+        val position = if (isCurrent) {
+            MusicVideoAudioSync.audioToVideoMs(video.videoId, exoPlayer.currentPosition)
+        } else {
+            0L
+        }
+        MusicVideoAudioSync.clearActive(video.videoId)
         exoPlayer.replaceMediaItem(index, replacement)
         // A queue restored paused part-way through a video resumes where it was.
         if (position > 0L) {
@@ -10333,6 +10886,11 @@ class PlaybackService : MediaLibraryService() {
 
     private fun onRemotePlaybackRouteChanged() {
         val remoteActive = speakers.active
+        if (pcSpeaker.active) {
+            autoplayLoadJob?.cancel()
+            autoplayLoadJob = null
+            autoplaySeed = null
+        }
         scrobbleTracker.onRemoteOwnershipChanged(remoteActive)
         if (remoteActive) {
             scrobbleTickJob?.cancel()
@@ -10563,7 +11121,7 @@ class PlaybackService : MediaLibraryService() {
             StreamFormat(codec = "opus", kbps = 256)
         } else {
             StreamFormat(
-                codec = plan.track.suffix.lowercase(Locale.ROOT).ifBlank { "flac" },
+                codec = plan.track.suffix.lowercase(Locale.ROOT).ifBlank { null },
                 kbps = plan.track.bitRateKbps,
             )
         }
@@ -10732,6 +11290,9 @@ class PlaybackService : MediaLibraryService() {
         )
         navidromeScrobbleInFlight.clear()
         navidromeTelemetryByMediaId.clear()
+        pendingNavidromeUpgrades.clear()
+        forcedNavidromePlans.clear()
+        MusicVideoAudioSync.clearActiveAll()
         NavidromePlaybackBridge.clearAll()
         NavidromeTelemetry.clear()
         ApplePlaybackBridge.clearAll()
@@ -10994,6 +11555,16 @@ class PlaybackService : MediaLibraryService() {
                 Player.COMMAND_ADJUST_DEVICE_VOLUME,
                 Player.COMMAND_ADJUST_DEVICE_VOLUME_WITH_FLAGS,
             )
+
+            // Remote speakers own seeking while local ExoPlayer stays idle with
+            // placeholder windows, which would otherwise omit seek commands.
+            val REMOTE_SEEK_COMMANDS = intArrayOf(
+                Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
+                Player.COMMAND_SEEK_BACK,
+                Player.COMMAND_SEEK_FORWARD,
+                Player.COMMAND_SEEK_TO_DEFAULT_POSITION,
+                Player.COMMAND_SEEK_TO_PREVIOUS,
+            )
         }
 
         /** The DAC's own volume stands in for the device's, unless a receiver is the speaker. */
@@ -11004,13 +11575,20 @@ class PlaybackService : MediaLibraryService() {
         // Media3 creates a fixed-volume provider for remote routes without
         // adjustment commands, even when the player implements the setters.
         private val hasRemoteVolume: Boolean get() = cast.active || dac
+        private val hasRemoteSeek: Boolean get() = cast.active && wrappedPlayer.mediaItemCount > 0
 
-        override fun getAvailableCommands(): Player.Commands =
-            if (hasRemoteVolume) super.getAvailableCommands().buildUpon().addAll(*DEVICE_VOLUME_COMMANDS).build()
-            else super.getAvailableCommands()
+        override fun getAvailableCommands(): Player.Commands {
+            if (!hasRemoteVolume && !hasRemoteSeek) return super.getAvailableCommands()
+            return super.getAvailableCommands().buildUpon().apply {
+                if (hasRemoteVolume) addAll(*DEVICE_VOLUME_COMMANDS)
+                if (hasRemoteSeek) addAll(*REMOTE_SEEK_COMMANDS)
+            }.build()
+        }
 
         override fun isCommandAvailable(command: Int): Boolean =
-            (hasRemoteVolume && command in DEVICE_VOLUME_COMMANDS) || super.isCommandAvailable(command)
+            (hasRemoteVolume && command in DEVICE_VOLUME_COMMANDS) ||
+                (hasRemoteSeek && command in REMOTE_SEEK_COMMANDS) ||
+                super.isCommandAvailable(command)
 
         /**
          * The DAC volume came or went ([routeChanged]), or moved. Told by the
@@ -11044,6 +11622,22 @@ class PlaybackService : MediaLibraryService() {
         override fun isPlaying() = if (cast.active) cast.isPlaying else super.isPlaying()
 
         override fun getPlaybackState() = if (cast.active) cast.playbackState else super.getPlaybackState()
+
+        override fun isLoading() = if (cast.active) cast.playbackState == Player.STATE_BUFFERING else super.isLoading()
+
+        override fun getPlaybackSuppressionReason(): Int =
+            if (cast.active) Player.PLAYBACK_SUPPRESSION_REASON_NONE else super.getPlaybackSuppressionReason()
+
+        override fun getPlayerError(): PlaybackException? =
+            if (cast.active) null else super.getPlayerError()
+
+        override fun isCurrentMediaItemSeekable(): Boolean =
+            if (hasRemoteSeek) true else super.isCurrentMediaItemSeekable()
+
+        override fun prepare() {
+            if (cast.active) return
+            super.prepare()
+        }
 
         override fun getCurrentPosition() =
             if (cast.active) cast.positionMs else super.getCurrentPosition()
@@ -13490,6 +14084,13 @@ class PlaybackService : MediaLibraryService() {
          */
         const val DURATION_SETTLE_MS = 8_000L
 
+        /** Timeout waiting for YouTube Opus head bytes when remote video-sync open is unavailable. */
+        const val VIDEO_SYNC_HEAD_TIMEOUT_MS = 12_000L
+
+        /** Overall budget for decoding and cross-correlating a music video audio candidate. */
+        const val VIDEO_SYNC_VERIFY_TIMEOUT_MS = 20_000L
+
+
         /** How many times one track is picked up off the floor — see [recoverFrom]. */
         const val MAX_RECOVERIES = 2
 
@@ -13806,3 +14407,57 @@ internal fun isControllerAllowed(
     automotive ||
     autoCompanion ||
     packageName in TRUSTED_CONTROLLER_PACKAGES
+
+/** Fallback YouTube Opus floor when the picked bitrate was not recorded (cached/prefetched). */
+private const val DEFAULT_YOUTUBE_OPUS_KBPS = 160
+
+/**
+ * Floor format representing a YouTube Opus stream. Never returns null
+ * so cached/prefetched Mixes tracks still allow 256k/320k upgrades to
+ * clear [SourceResolver.worthSwapping].
+ */
+internal fun youtubeOpusFloor(pickedKbps: Int?): StreamFormat =
+    StreamFormat(
+        codec = "opus",
+        kbps = pickedKbps?.takeIf { it > 0 } ?: DEFAULT_YOUTUBE_OPUS_KBPS,
+    )
+
+/**
+ * Pure decision boundary for bypassing [AudioCache] so a fresh playback
+ * open (`position == 0`) can serve an owned Navidrome stream even when
+ * Mixes read-ahead or Automix cached YouTube Opus earlier, while still
+ * refusing mid-stream switches (`position > 0`) that would mix files.
+ */
+internal fun shouldBypassCacheForFreshNavidrome(
+    position: Long,
+    isVideo: Boolean,
+    isForcedUpgrade: Boolean,
+    isForcedNavidrome: Boolean,
+    hasNavidromePin: Boolean,
+    hasYouTubeFallbackPin: Boolean,
+    navidromeActive: Boolean,
+    streamChoiceIsSubstitute: Boolean,
+    streamChoiceIsYouTube: Boolean,
+    heldByYouTubeCache: Boolean,
+    navidromeConfiguredAndPreferred: Boolean,
+    navidromeOffline: Boolean,
+    isDownloaded: Boolean,
+    substitutesRefused: Boolean,
+    hasNavidromeMatch: Boolean,
+): Boolean {
+    if (isForcedUpgrade) return isForcedNavidrome
+    if (hasNavidromePin) return true
+    if (hasYouTubeFallbackPin) return false
+    if (navidromeActive) return true
+    if (streamChoiceIsSubstitute) return false
+    if (position > 0L && (streamChoiceIsYouTube || heldByYouTubeCache)) return false
+    if (!navidromeConfiguredAndPreferred ||
+        navidromeOffline ||
+        isVideo ||
+        isDownloaded ||
+        substitutesRefused
+    ) {
+        return false
+    }
+    return hasNavidromeMatch
+}

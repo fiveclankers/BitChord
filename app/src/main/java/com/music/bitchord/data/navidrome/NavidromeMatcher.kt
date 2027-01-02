@@ -1,5 +1,6 @@
 package com.music.bitchord.data.navidrome
 
+import com.music.bitchord.playback.MusicVideoAudioSync
 import java.text.Normalizer
 import java.util.Locale
 import kotlin.math.abs
@@ -21,6 +22,7 @@ object NavidromeMatcher {
     private const val MIN_TITLE_SIMILARITY = 0.86f
     private const val MIN_ACCEPT_SCORE = 0.78f
     private const val AMBIGUITY_MARGIN = 0.03f
+    private const val VIDEO_AMBIGUITY_MARGIN = 0.06f
     private const val AMBIGUITY_HIGH_CONFIDENCE = 0.92f
 
     /**
@@ -59,22 +61,30 @@ object NavidromeMatcher {
             artist: String,
             durationSec: Int?,
             isrc: String? = null,
+            allowVideoDrift: Boolean = false,
         ): NavidromeMatch? {
             if (all.isEmpty()) return null
+            if (allowVideoDrift && MusicVideoAudioSync.isUnsafeVideoTitle(title)) return null
+            val wantedTitle = parseTitle(title, artist)
             val normIsrc = normalizeIsrc(isrc)
             if (normIsrc != null) {
                 byIsrc[normIsrc]?.let { candidates ->
-                    bestIsrcCandidate(candidates, durationSec)?.let { return it }
+                    bestIsrcCandidate(
+                        candidates = candidates,
+                        durationSec = durationSec,
+                        allowVideoDrift = allowVideoDrift,
+                        wantedTitle = wantedTitle,
+                    )?.let { return it }
                 }
             }
-            val wantedTitle = parseTitle(title, artist)
             if (wantedTitle.core.isEmpty()) return null
             val wantedArtist = parseArtist(artist)
             val exactCandidates = byCoreTitle[wantedTitle.core]
             if (!exactCandidates.isNullOrEmpty()) {
-                pickBestFuzzy(exactCandidates, wantedTitle, wantedArtist, durationSec)?.let { return it }
+                pickBestFuzzy(exactCandidates, wantedTitle, wantedArtist, durationSec, allowVideoDrift)
+                    ?.let { return it }
             }
-            return pickBestFuzzy(all, wantedTitle, wantedArtist, durationSec)
+            return pickBestFuzzy(all, wantedTitle, wantedArtist, durationSec, allowVideoDrift)
         }
 
         companion object {
@@ -88,16 +98,23 @@ object NavidromeMatcher {
         artist: String,
         durationSec: Int?,
         isrc: String? = null,
+        allowVideoDrift: Boolean = false,
     ): NavidromeMatch? {
         if (tracks.isEmpty()) return null
+        if (allowVideoDrift && MusicVideoAudioSync.isUnsafeVideoTitle(title)) return null
+        val wantedTitle = parseTitle(title, artist)
         val normIsrc = normalizeIsrc(isrc)
         if (normIsrc != null) {
             val isrcHits = tracks.filter { normalizeIsrc(it.isrc) == normIsrc }
             if (isrcHits.isNotEmpty()) {
-                bestIsrcCandidate(isrcHits, durationSec)?.let { return it }
+                bestIsrcCandidate(
+                    candidates = isrcHits,
+                    durationSec = durationSec,
+                    allowVideoDrift = allowVideoDrift,
+                    wantedTitle = wantedTitle,
+                )?.let { return it }
             }
         }
-        val wantedTitle = parseTitle(title, artist)
         if (wantedTitle.core.isEmpty()) return null
         val wantedArtist = parseArtist(artist)
         val hasTargetDur = durationSec != null && durationSec > 0
@@ -105,7 +122,7 @@ object NavidromeMatcher {
         for (track in tracks) {
             // Fast integer rejection before allocating normalized strings.
             if (hasTargetDur && track.durationSec > 0 &&
-                abs(track.durationSec - durationSec!!) > EXACT_DURATION_LIMIT_SEC
+                !durationWithinFastBound(durationSec!!, track.durationSec, allowVideoDrift)
             ) {
                 continue
             }
@@ -113,12 +130,24 @@ object NavidromeMatcher {
                 IndexedTrack(track, parseTitle(track.title, track.artist), parseArtist(track.artist)),
             )
         }
-        return pickBestFuzzy(candidates, wantedTitle, wantedArtist, durationSec)
+        return pickBestFuzzy(candidates, wantedTitle, wantedArtist, durationSec, allowVideoDrift)
+    }
+
+    private fun durationWithinFastBound(
+        wantedSec: Int,
+        candidateSec: Int,
+        allowVideoDrift: Boolean,
+    ): Boolean = if (allowVideoDrift) {
+        MusicVideoAudioSync.isVideoDurationCompatible(wantedSec, candidateSec)
+    } else {
+        abs(candidateSec - wantedSec) <= EXACT_DURATION_LIMIT_SEC
     }
 
     private fun bestIsrcCandidate(
         candidates: List<NavidromeTrack>,
         durationSec: Int?,
+        allowVideoDrift: Boolean = false,
+        wantedTitle: ParsedTitle? = null,
     ): NavidromeMatch? {
         val hasTargetDur = durationSec != null && durationSec > 0
         var bestTrack: NavidromeTrack? = null
@@ -126,10 +155,18 @@ object NavidromeMatcher {
         var bestBitRate = -1
         var bestSize = -1L
         for (track in candidates) {
+            if (allowVideoDrift && wantedTitle != null) {
+                val gotVersions = parseTitle(track.title, track.artist).versions
+                if (gotVersions != wantedTitle.versions) continue
+            }
             val drift = if (hasTargetDur && track.durationSec > 0) {
-                abs(track.durationSec - durationSec!!).also {
-                    if (it > ISRC_DURATION_LIMIT_SEC) continue
+                val allowed = if (allowVideoDrift) {
+                    MusicVideoAudioSync.isVideoDurationCompatible(durationSec, track.durationSec)
+                } else {
+                    abs(track.durationSec - durationSec!!) <= ISRC_DURATION_LIMIT_SEC
                 }
+                if (!allowed) continue
+                abs(track.durationSec - durationSec!!)
             } else {
                 0
             }
@@ -155,6 +192,7 @@ object NavidromeMatcher {
         wantedTitle: ParsedTitle,
         wantedArtist: ParsedArtist,
         durationSec: Int?,
+        allowVideoDrift: Boolean = false,
     ): NavidromeMatch? {
         val scored = ArrayList<ScoredCandidate>()
         val hasTargetDur = durationSec != null && durationSec > 0
@@ -162,11 +200,12 @@ object NavidromeMatcher {
             val track = entry.track
             // Fast integer bound before any string or edit-distance work.
             if (hasTargetDur && track.durationSec > 0 &&
-                abs(track.durationSec - durationSec!!) > EXACT_DURATION_LIMIT_SEC
+                !durationWithinFastBound(durationSec!!, track.durationSec, allowVideoDrift)
             ) {
                 continue
             }
-            val candidate = scoreCandidate(entry, wantedTitle, wantedArtist, durationSec) ?: continue
+            val candidate = scoreCandidate(entry, wantedTitle, wantedArtist, durationSec, allowVideoDrift)
+                ?: continue
             scored.add(candidate)
         }
         if (scored.isEmpty()) return null
@@ -177,11 +216,13 @@ object NavidromeMatcher {
                 .thenByDescending { it.entry.track.sizeBytes },
         )
         val top = scored[0]
-        if (top.score < AMBIGUITY_HIGH_CONFIDENCE && scored.size > 1) {
+        val isVideoDriftWinner = allowVideoDrift && top.driftOrMax > EXACT_DURATION_LIMIT_SEC
+        val ambiguityMargin = if (isVideoDriftWinner) VIDEO_AMBIGUITY_MARGIN else AMBIGUITY_MARGIN
+        if ((isVideoDriftWinner || top.score < AMBIGUITY_HIGH_CONFIDENCE) && scored.size > 1) {
             val distinctRunnerUp = scored.drop(1).firstOrNull { other ->
                 !isSameRecording(top.entry, other.entry)
             }
-            if (distinctRunnerUp != null && (top.score - distinctRunnerUp.score) < AMBIGUITY_MARGIN) {
+            if (distinctRunnerUp != null && (top.score - distinctRunnerUp.score) < ambiguityMargin) {
                 return null
             }
         }
@@ -193,6 +234,7 @@ object NavidromeMatcher {
         wantedTitle: ParsedTitle,
         wantedArtist: ParsedArtist,
         durationSec: Int?,
+        allowVideoDrift: Boolean = false,
     ): ScoredCandidate? {
         val gotTitle = entry.parsedTitle
         val gotArtist = entry.parsedArtist
@@ -220,6 +262,8 @@ object NavidromeMatcher {
         val artistMatch = if (hasWantedArtist && hasGotArtist) {
             compareArtists(wantedArtist, gotArtist) ?: return null
         } else {
+            // Video audio replacement always requires artist corroboration.
+            if (allowVideoDrift) return null
             // Without both artist fields, only accept an exact title with tight duration corroboration.
             if (!exactTitle || drift == null || drift > 2) return null
             ArtistScore(score = 0.78f, isExact = false)
@@ -231,7 +275,14 @@ object NavidromeMatcher {
             } else {
                 FUZZY_DURATION_LIMIT_SEC
             }
-            if (drift > maxDrift) return null
+            if (drift > maxDrift) {
+                if (!allowVideoDrift ||
+                    !exactTitle ||
+                    !MusicVideoAudioSync.isVideoDurationCompatible(durationSec, entry.track.durationSec)
+                ) {
+                    return null
+                }
+            }
         } else if (!exactTitle) {
             // Missing duration on either side requires exact normalized title.
             return null
@@ -242,7 +293,8 @@ object NavidromeMatcher {
                 drift == 0 -> 1.0f
                 drift <= 2 -> 0.92f
                 drift <= 4 -> 0.80f
-                else -> 0.68f
+                drift <= EXACT_DURATION_LIMIT_SEC -> 0.68f
+                else -> (0.64f - ((drift - EXACT_DURATION_LIMIT_SEC).toFloat() / 220f)).coerceAtLeast(0.42f)
             }
         } else {
             0.50f
@@ -598,11 +650,11 @@ object NavidromeMatcher {
 
     /** Meaningful take differences that must match bidirectionally. */
     private val VERSION_WORDS = setOf(
-        "live", "concert", "unplugged", "acoustic", "remix", "remixes", "rmx",
+        "live", "concert", "unplugged", "acoustic", "remix", "remixes", "rmx", "refix",
         "instrumental", "karaoke", "acapella", "acappella", "demo",
         "sped", "spedup", "speedup", "slowed", "reverb", "nightcore",
         "cover", "reprise", "remake", "rework", "extended", "edit",
-        "mix", "dub", "vip", "bootleg", "mashup", "flip",
+        "mix", "dub", "vip", "bootleg", "mashup", "medley", "flip",
         "session", "sessions", "lofi", "orchestral", "symphonic",
         "vocal", "vocals", "backing", "stem", "stems", "stripped", "alternate",
     )

@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.StateFlow
  * [PlayerPlatform.install] before the player is first drawn.
  */
 interface PlayerHost {
+    val desktopStream: StateFlow<DesktopStream?> get() = NoDesktopStream
     val settings: PlayerSettingsSource
 
     /** Optional in-process feed; platforms without AutoMix leave it absent. */
@@ -167,8 +168,20 @@ interface PlayerHost {
      */
     val connectOutputs: StateFlow<List<ConnectOutputUi>> get() = NoConnect
 
+    /** Whether this phone is explicitly playing separately from connected PCs. */
+    val connectIndependentMode: StateFlow<Boolean> get() = NoConnectIndependent
+
     /** Make that PC the speaker. */
     fun selectConnectOutput(id: String) = Unit
+
+    /** Rejoin / control a connected PC without overwriting its playback. */
+    fun rejoinConnectOutput(id: String) = selectConnectOutput(id)
+
+    /** Explicitly transfer this phone's playback at its current position to a connected PC. */
+    fun transferToConnectOutput(id: String) = selectConnectOutput(id)
+
+    /** Enter or exit explicit independent playback mode. */
+    fun setConnectIndependentMode(enabled: Boolean) = Unit
 
     /** Whether this host can open Connect / PC pairing from the output drawer. */
     val canOpenConnect: Boolean get() = false
@@ -243,7 +256,14 @@ internal fun MusicVideoSurface(
 ) = PlayerPlatform.host.MusicVideo(videoId, fit, onRenderedChanged, modifier)
 
 private val NoWatch = MutableStateFlow(WatchOutputUi())
+data class DesktopStream(val name: String, val source: String?, val quality: String?) {
+    val label: String get() = listOfNotNull(source?.takeIf { it.isNotBlank() } ?: name,
+        quality?.takeIf { it.isNotBlank() }).joinToString(" · ")
+}
+
+private val NoDesktopStream = MutableStateFlow<DesktopStream?>(null)
 private val NoConnect = MutableStateFlow(emptyList<ConnectOutputUi>())
+private val NoConnectIndependent = MutableStateFlow(false)
 
 /** A PC running BitChord, as the output drawer draws it. */
 data class ConnectOutputUi(
@@ -258,6 +278,10 @@ data class ConnectOutputUi(
     val playing: String? = null,
     /** Optional explicit playback-device / provider detail shown under the PC name. */
     val detail: String? = null,
+    /** True when the PC has an active track that this phone can rejoin/control without moving audio. */
+    val canRejoin: Boolean = false,
+    /** True when the phone can explicitly transfer its current local track to this PC. */
+    val canTransfer: Boolean = false,
 )
 
 /** What the output drawer needs to draw the watch's row. */

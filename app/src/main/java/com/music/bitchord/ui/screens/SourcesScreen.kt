@@ -70,7 +70,6 @@ import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.R
 import com.music.bitchord.connect.LanConnect
-import com.music.bitchord.connect.isAppleTrackId
 import com.music.bitchord.data.apple.AppleMusicConfig
 import com.music.bitchord.data.proxy.ProxyMode
 import com.music.bitchord.data.settings.AppSettings
@@ -334,7 +333,7 @@ fun SourcesScreen(
         )?.let { id -> connectPeers.firstOrNull { it.id == id } }
         val appleStatusSummary = when {
             !applePairedEnabled -> stringResource(R.string.apple_music_sonora_enable_subtitle)
-            activeAppleSpeaker != null && activeAppleSpeaker.state?.track?.id?.let(::isAppleTrackId) == true ->
+            activeAppleSpeaker != null && activeAppleSpeaker.state?.source == "Apple Music" ->
                 stringResource(R.string.apple_music_sonora_status_playing_apple, activeAppleSpeaker.name)
             activeAppleSpeaker != null ->
                 stringResource(R.string.apple_music_sonora_status_playing_pc, activeAppleSpeaker.name)

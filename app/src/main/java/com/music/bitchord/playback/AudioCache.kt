@@ -26,6 +26,7 @@ import java.io.IOException
 import com.music.bitchord.data.innertube.StreamResolver
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.connect.isAppleTrackId
+import com.music.bitchord.data.apple.ApplePlaybackBridge
 import com.music.bitchord.data.navidrome.NavidromeConfig
 import com.music.bitchord.data.navidrome.NavidromeIndex
 import com.music.bitchord.data.navidrome.NavidromeProbe
@@ -1259,9 +1260,11 @@ object AudioCache {
     private fun settleDirectEntry(uri: Uri) {
         if (uri.scheme != "bitchord" || uri.authority != "watch") return
         val videoId = uri.getQueryParameter("v") ?: return
-        // A rendition of its own (an upgrade, a revert), the watch's capped
-        // copy and Automix's Opus are none of this: each has its own entry.
+        // A rendition of its own (an upgrade, a revert), a music video (which
+        // starts on YouTube and upgrades after acoustic sync verification), the
+        // watch's capped copy and Automix's Opus are none of this.
         if (QualityUpgrade.cacheTag(uri) != null ||
+            uri.getQueryParameter("m") == "1" ||
             uri.getQueryParameter(WATCH_READ_PARAM) != null ||
             AutomixAnalysisSource.requestsYouTubeOpus(
                 uri.getQueryParameter(AutomixAnalysisSource.OPUS_QUERY_PARAMETER),
@@ -1640,6 +1643,7 @@ object AudioCache {
             title = upcoming.target.title,
             artist = upcoming.target.artist,
             durationSec = upcoming.target.durationSec,
+            isrc = ApplePlaybackBridge.isrcFor(upcoming.mediaId),
         ) != null
     }
 
@@ -2001,17 +2005,13 @@ object AudioCache {
                     length = want,
                     pinKey = true,
                 )
-                if (alignmentPrefixBytes(videoId) < MIN_ALIGNMENT_PREFIX_BYTES) {
-                    // The plain Opus copy would not come: on the networks where
-                    // its googlevideo resolve fails it never does, while
-                    // playback of the very same track is unbothered because it
-                    // reads whichever source the substitution chose — which is
-                    // also exactly what the direction that *works* measures
-                    // against. So when the pinned copy comes up short, pull
-                    // that copy instead: alignment opens the fullest copy on
-                    // disk anyway, and a failed head here otherwise costs the
-                    // whole switch its smart align while the swap goes ahead
-                    // regardless.
+                if (alignmentPrefixBytes(videoId) < MIN_ALIGNMENT_PREFIX_BYTES &&
+                    StreamChoice.of(videoId) != null
+                ) {
+                    // Only fall back to the live watch URI when playback has
+                    // already settled a StreamChoice for this track; otherwise
+                    // pulling a metadata-less watch URI would resolve YouTube
+                    // and pin StreamChoice to YouTube ahead of Navidrome/addons.
                     pull(
                         videoId,
                         Uri.parse("bitchord://watch?v=$videoId"),
@@ -2257,6 +2257,42 @@ object AudioCache {
     }
 
     private val renditionKeys = ConcurrentHashMap<String, Pair<Long, List<String>>>()
+
+    /** Cached YouTube Opus handle for acoustic sync verification. */
+    data class YouTubeSyncSource(
+        val dataSource: MediaDataSource,
+        val isComplete: Boolean,
+    )
+
+    /**
+     * Opens the cached YouTube Opus audio for [videoId] strictly for acoustic
+     * sync verification of a music video upgrade. Prefers the plain `videoId`
+     * entry (never an upgraded `#hifi` or substituted copy).
+     */
+    fun openYouTubeAudioForSync(videoId: String): YouTubeSyncSource? {
+        if (!::cache.isInitialized || videoId.isBlank()) return null
+        val watch = Uri.parse("bitchord://watch?v=$videoId")
+        val onDisk = renditionsOf(watch)
+        val plain = onDisk.firstOrNull { it.key == videoId }
+        val ytOrigin = onDisk
+            .filter { key ->
+                !key.key.contains("#hifi") &&
+                    runCatching { cache.getContentMetadata(key.key).get(META_ORIGIN, null as String?) }
+                        .getOrNull() == Origin.YOUTUBE.name
+            }
+            .maxByOrNull { it.cachedPrefix }
+        val pick = when {
+            plain != null && plain.isComplete -> plain
+            ytOrigin != null && ytOrigin.isComplete -> ytOrigin
+            plain != null && plain.cachedPrefix >= MIN_ALIGNMENT_PREFIX_BYTES -> plain
+            ytOrigin != null && ytOrigin.cachedPrefix >= MIN_ALIGNMENT_PREFIX_BYTES -> ytOrigin
+            else -> plain ?: ytOrigin
+        } ?: return null
+        return YouTubeSyncSource(
+            dataSource = renditionDataSource(watch, pick),
+            isComplete = pick.isComplete,
+        )
+    }
 
     /** The cache key [uri] itself resolves to right now — the rendition the player is using. */
     fun cacheKeyOf(uri: Uri): String = keyFactory.buildCacheKey(DataSpec(uri))

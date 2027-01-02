@@ -41,6 +41,7 @@ import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.ChunkedDataSource
 import com.music.bitchord.playback.MusicOnlyPlayback
+import com.music.bitchord.playback.MusicVideoAudioSync
 import com.music.bitchord.playback.toSong
 import com.music.bitchord.ui.rememberIsForeground
 import kotlinx.coroutines.CancellationException
@@ -157,6 +158,14 @@ object MusicVideoEngine {
             // A held video that found no audio version settles as itself
             // without a media item change, so its picture is asked for here.
             MusicOnlyPlayback.pictureChanges.drop(1).collect { refresh() }
+        }
+        scope.launch {
+            // Re-anchor picture timing immediately when upgraded matched audio
+            // activates or clears an audio-to-video alignment.
+            MusicVideoAudioSync.activeChanges.drop(1).collect {
+                lastSeekAt = 0L
+                sync()
+            }
         }
     }
 
@@ -557,9 +566,11 @@ object MusicVideoEngine {
             if (stream.aspect > 0f) _aspect.value = stream.aspect
             _quality.value = _quality.value.copy(heights = stream.heights, activeHeight = stream.height)
             loadedProfile = stream.profileId
-            val start = controller?.currentPosition?.coerceAtLeast(0L) ?: 0L
-            exo.setMediaSource(source, start + seekLeadMs)
-            exo.playWhenReady = controller?.isPlaying == true
+            val rawStart = controller?.currentPosition?.coerceAtLeast(0L) ?: 0L
+            val mappedStart = MusicVideoAudioSync.mapAudioToVideo(videoId, rawStart, videoDurationMs = null)
+            val start = mappedStart.positionMs.coerceAtLeast(0L)
+            exo.setMediaSource(source, if (mappedStart.holdPaused) start else start + seekLeadMs)
+            exo.playWhenReady = controller?.isPlaying == true && !mappedStart.holdPaused
             exo.prepare()
             lastSeekAt = System.currentTimeMillis()
             seekStartedAt = lastSeekAt
@@ -607,22 +618,47 @@ object MusicVideoEngine {
     private fun sync() {
         val audio = controller ?: return
         val exo = player ?: return
-        if (loadedId == null || exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED) return
+        val id = loadedId ?: return
+        if (exo.playbackState == Player.STATE_IDLE) return
         val speed = audio.playbackParameters.speed
-        val audioPos = audio.currentPosition
+        val audioPos = audio.currentPosition.coerceAtLeast(0L)
+        val videoDuration = exo.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+        val mapped = MusicVideoAudioSync.mapAudioToVideo(id, audioPos, videoDuration)
+        val targetPos = mapped.positionMs
         val now = System.currentTimeMillis()
-        if (!audio.isPlaying) {
+
+        if (!audio.isPlaying || mapped.holdPaused) {
             exo.playWhenReady = false
             setSpeed(exo, speed)
-            // Paused: the exact frame, so a scrub shows where it lands.
-            if (abs(exo.currentPosition - audioPos) > 40L && now - lastSeekAt > 120L) seek(exo, audioPos)
+            // Paused or held outside the video bounds: land on the exact frame
+            // so scrubbing always displays the matching moment.
+            if (exo.playbackState != Player.STATE_ENDED &&
+                abs(exo.currentPosition - targetPos) > 40L &&
+                now - lastSeekAt > 120L
+            ) {
+                seek(exo, targetPos)
+            }
             return
         }
+
+        // If the picture reached the end (e.g. upgraded audio extended slightly
+        // past the video) and the listener seeks back into the video, resume it.
+        if (exo.playbackState == Player.STATE_ENDED) {
+            if (videoDuration != null &&
+                targetPos < videoDuration - SEEK_DRIFT_MS &&
+                now - lastSeekAt > 120L
+            ) {
+                exo.playWhenReady = true
+                seek(exo, targetPos + seekLeadMs)
+            }
+            return
+        }
+
         exo.playWhenReady = true
         if (exo.playbackState == Player.STATE_BUFFERING) return
-        val drift = exo.currentPosition - audioPos
+        val drift = exo.currentPosition - targetPos
         if (abs(drift) > SEEK_DRIFT_MS) {
-            if (now - lastSeekAt > SEEK_COOLDOWN_MS) seek(exo, audioPos + seekLeadMs)
+            if (now - lastSeekAt > SEEK_COOLDOWN_MS) seek(exo, targetPos + seekLeadMs)
             return
         }
         // Catch up (or wait) over about a second, rather than jumping.

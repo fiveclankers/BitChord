@@ -64,8 +64,6 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.R
 import com.music.bitchord.connect.LanConnect
-import com.music.bitchord.connect.isAppleTrackId
-import com.music.bitchord.data.apple.AppleMusicConfig
 import com.music.bitchord.data.apple.ApplePlaybackBridge
 import com.music.bitchord.data.NerdStats
 import com.music.bitchord.data.navidrome.NavidromeConfig
@@ -212,7 +210,6 @@ fun AudioPipelineDialog(
     val connectPeers by LanConnect.peers.collectAsStateWithLifecycle()
     val connectPaired by LanConnect.paired.collectAsStateWithLifecycle()
     val appleTelemetry by ApplePlaybackBridge.telemetry.collectAsStateWithLifecycle()
-    val applePairedEnabled by AppleMusicConfig.pairedSonoraEnabled.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -284,6 +281,20 @@ fun AudioPipelineDialog(
         onDismiss = onDismiss,
         modifier = modifier,
     ) {
+        // A paused queue on this phone can still have a perfectly valid local decoder
+        // snapshot. None of those measurements describe the PC sound card or its stream.
+        val remoteId = speakerPeerId
+        if (remoteId != null) {
+            val peer = connectPeers.firstOrNull { it.id == remoteId }
+            val state = peer?.state?.takeIf { it.active }
+            SourceRouteSection(icon = Icons.Rounded.Cloud, title = "Sonora") {
+                PipelineRow("Playback Target", peer?.name
+                    ?: connectPaired.firstOrNull { it.id == remoteId }?.name ?: "PC")
+                PipelineRow(stringResource(R.string.pipeline_source), state?.source ?: "—")
+                PipelineRow(stringResource(R.string.pipeline_format), state?.quality ?: "—")
+            }
+            return@AudioPopupCard
+        }
         // The signal flow redraws every frame while playing. On its own
         // layer, each frame re-records just these lines rather than every
         // stage row and the frosted card they sit on.
@@ -303,38 +314,18 @@ fun AudioPipelineDialog(
             // 0. Source & Route telemetry (above Stage 0 so the 5-stage signal bus stays unchanged)
             val showSourceRoute = navidromeConfigured ||
                 navidromeTelemetry != null ||
-                appleTelemetry != null ||
-                speakerPeerId != null
+                appleTelemetry != null
             if (showSourceRoute) {
                 val telemetry = navidromeTelemetry
-                val activePeer = speakerPeerId?.let { id -> connectPeers.firstOrNull { it.id == id } }
-                val activePeerName = activePeer?.name
-                    ?: speakerPeerId?.let { id -> connectPaired.firstOrNull { it.id == id }?.name }
-                    ?: "Connected PC"
-                val remoteAppleActive = activePeer?.state?.track?.id?.let(::isAppleTrackId) == true
                 val probeSummary = if (navidromeProbe.state != ProbeState.UNKNOWN) {
                     NavidromeProbe.formatSummary(navidromeProbe)
                 } else {
                     telemetry?.probeSummary?.takeIf { it.isNotBlank() }
                         ?: NavidromeProbe.formatSummary(navidromeProbe)
                 }
-                val routeSummary = when {
-                    speakerPeerId != null && remoteAppleActive -> "Apple Music AAC (via paired Sonora)"
-                    speakerPeerId != null && applePairedEnabled -> "Paired Sonora playback (desktop source)"
-                    appleTelemetry != null -> appleTelemetry?.route
-                    else -> telemetry?.decision?.takeIf { it.isNotBlank() }
-                }
-                val streamSummary = when {
-                    speakerPeerId != null && remoteAppleActive -> "Sonora desktop Apple Music provider"
-                    speakerPeerId != null -> "Sonora active desktop provider"
-                    appleTelemetry != null -> appleTelemetry?.detail
-                    else -> telemetry?.streamSummary?.takeIf { it.isNotBlank() }
-                }
-                val playbackTarget = if (speakerPeerId != null) {
-                    "$activePeerName (desktop audio)"
-                } else {
-                    appleTelemetry?.playbackTarget ?: "This phone"
-                }
+                val routeSummary = appleTelemetry?.route ?: telemetry?.decision
+                val streamSummary = appleTelemetry?.detail ?: telemetry?.streamSummary
+                val playbackTarget = appleTelemetry?.playbackTarget ?: "This phone"
                 PipelineRule()
                 SourceRouteSection(icon = Icons.Rounded.Cloud, title = "Source & Route") {
                     routeSummary?.takeIf { it.isNotBlank() }?.let {

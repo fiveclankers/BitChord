@@ -13,6 +13,7 @@ import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.DeviceInfo
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackParameters
@@ -57,6 +58,15 @@ internal class StableSessionPlayer(
 
     /** The player this facade currently forwards to (the active deck's session wrapper). */
     val current: Player get() = delegate
+
+    /**
+     * Live duration in ms directly from [delegate], exposing remote speaker
+     * durations even before a timeline snapshot crosses binder IPC.
+     */
+    val liveDurationMs: Long
+        get() = delegate.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+            ?: duration.takeIf { it != C.TIME_UNSET && it > 0L }
+            ?: 0L
 
     companion object {
         /**
@@ -132,6 +142,15 @@ internal class StableSessionPlayer(
                 state
             }
         }
+        val currentIndex = p.currentMediaItemIndex
+        // Only synthesize an idle window for remote playback. Local, possibly
+        // multi-period media must retain its original period durations.
+        val remote = p.deviceInfo.playbackType == DeviceInfo.PLAYBACK_TYPE_REMOTE
+        val currentDurationUs = if (remote) {
+            p.duration.takeIf { it in 1L..(Long.MAX_VALUE / 1_000L) }
+                ?.let { it * 1_000L } ?: C.TIME_UNSET
+        } else C.TIME_UNSET
+        val currentSeekable = remote && p.isCurrentMediaItemSeekable
         return State.Builder()
             .setAvailableCommands(p.availableCommands)
             .setPlayWhenReady(p.playWhenReady, playWhenReadyReason)
@@ -153,12 +172,22 @@ internal class StableSessionPlayer(
             .setDeviceVolume(p.deviceVolume)
             .setIsDeviceMuted(p.isDeviceMuted)
             .setPlaylist(
-                if (timeline.isEmpty) timeline else QueueOrderTimeline(timeline, artwork, p.currentMediaItemIndex),
+                if (timeline.isEmpty) {
+                    timeline
+                } else {
+                    QueueOrderTimeline(
+                        timeline = timeline,
+                        artwork = artwork,
+                        current = currentIndex,
+                        currentDurationUs = currentDurationUs,
+                        currentSeekable = currentSeekable,
+                    )
+                },
                 p.currentTracks,
                 artwork(p.mediaMetadata),
             )
             .setPlaylistMetadata(p.playlistMetadata)
-            .setCurrentMediaItemIndex(p.currentMediaItemIndex)
+            .setCurrentMediaItemIndex(currentIndex)
             .setContentPositionMs { delegate.currentPosition }
             .setContentBufferedPositionMs { delegate.bufferedPosition }
             .setTotalBufferedDurationMs { delegate.totalBufferedDuration }
@@ -371,9 +400,21 @@ internal class QueueOrderTimeline(
      * reads the playing one's, so that is the one change left, once a track.
      */
     private val current: Int = C.INDEX_UNSET,
+    /**
+     * Authoritative duration of the playing window when a remote speaker
+     * (Connect PC, Cast, Watch) owns playback while local ExoPlayer stays idle.
+     */
+    private val currentDurationUs: Long = C.TIME_UNSET,
+    /** Whether the playing window is seekable (e.g. remote speaker over an idle local ExoPlayer). */
+    private val currentSeekable: Boolean = false,
 ) : ForwardingTimeline(timeline) {
+    private fun hasCurrentOverride(windowIndex: Int): Boolean =
+        current != C.INDEX_UNSET && windowIndex == current &&
+            (currentDurationUs != C.TIME_UNSET || currentSeekable)
+
     private fun hidden(windowIndex: Int, placeholder: Boolean) =
-        current != C.INDEX_UNSET && (placeholder || windowIndex > current)
+        current != C.INDEX_UNSET &&
+            (windowIndex > current || (placeholder && !hasCurrentOverride(windowIndex)))
 
     override fun getWindow(windowIndex: Int, window: Window, defaultPositionProjectionUs: Long): Window {
         timeline.getWindow(windowIndex, window, defaultPositionProjectionUs)
@@ -386,6 +427,22 @@ internal class QueueOrderTimeline(
             window.isSeekable = false
             window.isDynamic = true
             window.isPlaceholder = true
+        } else if (hasCurrentOverride(windowIndex)) {
+            if (currentDurationUs != C.TIME_UNSET &&
+                (window.durationUs == C.TIME_UNSET || window.isPlaceholder ||
+                    kotlin.math.abs(window.durationUs - currentDurationUs) >= 1_000L)
+            ) {
+                window.durationUs = currentDurationUs
+            }
+            if (currentSeekable && !window.isSeekable) {
+                window.isSeekable = true
+            }
+            if (window.isPlaceholder) {
+                window.isPlaceholder = false
+                window.isDynamic = false
+                window.defaultPositionUs = 0L
+                window.positionInFirstPeriodUs = 0L
+            }
         }
         return window
     }
@@ -397,6 +454,17 @@ internal class QueueOrderTimeline(
             period.durationUs = C.TIME_UNSET
             period.positionInWindowUs = 0L
             period.isPlaceholder = true
+        } else if (hasCurrentOverride(period.windowIndex)) {
+            if (currentDurationUs != C.TIME_UNSET &&
+                (period.durationUs == C.TIME_UNSET || period.isPlaceholder ||
+                    kotlin.math.abs(period.durationUs - currentDurationUs) >= 1_000L)
+            ) {
+                period.durationUs = currentDurationUs
+            }
+            if (period.isPlaceholder) {
+                period.isPlaceholder = false
+                period.positionInWindowUs = 0L
+            }
         }
         return period
     }
